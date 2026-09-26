@@ -1,0 +1,25 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "RTKLIB: build rnx2rtkp",
+      "type": "process",
+      "command": "make",
+      "args": ["CC=gcc", "LDLIBS=-lm -lrt"],
+      "options": {
+        "cwd": "${workspaceFolder}/app/consapp/rnx2rtkp/gcc"
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": {
+        "base": "$gcc",
+        "fileLocation": [
+          "autoDetect",
+          "${workspaceFolder}/app/consapp/rnx2rtkp/gcc"
+        ]
+      }
+    }
+  ]
+}
