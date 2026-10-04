@@ -25,6 +25,21 @@ t_ppp      : lambda.o
 t_ionex    : t_ionex.o rtkcmn.o preceph.o ionex.o
 t_tle      : t_tle.o rtkcmn.o rinex.o ephemeris.o sbas.o preceph.o tle.o
 
+# Focused point-position regression; independent of the legacy all/utest targets.
+# t_pntpos.c includes pntpos.c to exercise its file-local estimator directly.
+PNT_SOURCES = $(SRC)/rtkcmn.c $(SRC)/ephemeris.c $(SRC)/preceph.c \
+              $(SRC)/sbas.c $(SRC)/ionex.c
+PNT_FLAGS = -std=gnu99 -Wall -Wextra -O2 -g -DTRACE \
+            -DENAGLO -DENAQZS -DENAGAL -DENACMP -DENAIRN -DNFREQ=5
+
+t_pntpos: t_pntpos.c $(SRC)/pntpos.c $(SRC)/rtklib.h $(PNT_SOURCES)
+	$(CC) $(CPPFLAGS) $(PNT_FLAGS) -I$(SRC) -o $@ \
+	    t_pntpos.c $(PNT_SOURCES) $(LDFLAGS) -lm -lrt -pthread
+
+.PHONY: check-pntpos
+check-pntpos: t_pntpos
+	./t_pntpos
+
 rtkcmn.o   : $(SRC)/rtklib.h $(SRC)/rtkcmn.c
 	$(CC) -c $(CFLAGS) $(SRC)/rtkcmn.c
 rinex.o    : $(SRC)/rtklib.h $(SRC)/rinex.c
@@ -85,5 +100,4 @@ utest14 :
 	./t_tle     > utest14.out
 
 clean :
-	rm -f *.o *.out *.exe $(BIN) *.stackdump gmon.out
-
+	rm -f *.o *.out *.exe $(BIN) t_pntpos *.stackdump gmon.out

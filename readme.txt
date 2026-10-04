@@ -6,6 +6,8 @@ DESCRIPTION
 
 The development branch for RTKLIB 2.4.3.
 
+Fork fixes, build instructions, and verification: doc/fork-fixes.md.
+
 UPDATE HISTORY
 
 2014/09/07  2.4.3 b1  add 3-panel and veritical-panel modes for RTKNAVI
