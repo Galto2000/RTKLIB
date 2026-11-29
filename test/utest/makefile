@@ -98,6 +98,14 @@ check-sat-trace:
 	    $(PYTHON) "$(CURDIR)/check-sat-trace.py" \
 	        "$(CURDIR)/../../app/consapp/rnx2rtkp/gcc/rnx2rtkp" "$(CURDIR)/../data" fixture.trace
 
+# The fixture includes the relative solver to test its file-local stages.
+.PHONY: check-rtk-validity
+check-rtk-validity:
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+	    $(CC) $(CPPFLAGS) $(PNT_FLAGS) -I$(SRC) -ffunction-sections -fdata-sections \
+	        -o "$$tmp/t_rtk_validity" t_rtk_validity.c $(PNT_SOURCES) $(SRC)/ppp.c $(SRC)/tides.c \
+	        $(LDFLAGS) -Wl,--gc-sections -lm -lrt -pthread && "$$tmp/t_rtk_validity"
+
 rtkcmn.o   : $(SRC)/rtklib.h $(SRC)/rtkcmn.c
 	$(CC) -c $(CFLAGS) $(SRC)/rtkcmn.c
 rinex.o    : $(SRC)/rtklib.h $(SRC)/rinex.c

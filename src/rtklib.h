@@ -1179,6 +1179,9 @@ typedef struct {        /* RTK control/result type */
     int neb;            /* bytes in error message buffer */
     char errbuf[MAXERRMSG]; /* error message buffer */
     prcopt_t opt;       /* processing options */
+    /* Relative RTK state metadata. Appended fields change the rtk_t ABI. */
+    uint8_t amb_initialized[MAXSAT][NFREQ]; /* effective phase-bias frequency */
+    uint8_t gf_valid[MAXSAT][NFREQ-1]; /* last valid L1-minus-Lk history */
 } rtk_t;
 
 typedef struct {        /* receiver raw data control type */
@@ -1377,6 +1380,10 @@ EXPORT int  lsq   (const double *A, const double *y, int n, int m, double *x,
                    double *Q);
 EXPORT int  filter(double *x, double *P, const double *H, const double *v,
                    const double *R, int n, int m);
+/* Select active states by mask (one byte per row), including finite zeros.
+ * The caller validates the selected estimates and covariance. */
+EXPORT int  filter_mask(double *x, double *P, const double *H, const double *v,
+                        const double *R, int n, int m, const uint8_t *active);
 EXPORT int  smoother(const double *xf, const double *Qf, const double *xb,
                      const double *Qb, int n, double *xs, double *Qs);
 EXPORT void matprint (const double *A, int n, int m, int p, int q);

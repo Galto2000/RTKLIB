@@ -1283,7 +1283,7 @@ extern int lsq(const double *A, const double *y, int n, int m, double *x,
 *          double *Pp       O   covariance matrix of states after update (n x n)
 * return : status (0:ok,<0:error)
 * notes  : matirix stored by column-major order (fortran convention)
-*          if state x[i]==0.0, not updates state x[i]/P[i+i*n]
+*          the wrapper selects the effective rows before this update
 *-----------------------------------------------------------------------------*/
 static int filter_(const double *x, const double *P, const double *H,
                    const double *v, const double *R, int n, int m,
@@ -1305,13 +1305,20 @@ static int filter_(const double *x, const double *P, const double *H,
     free(F); free(Q); free(K); free(I);
     return info;
 }
-extern int filter(double *x, double *P, const double *H, const double *v,
-                  const double *R, int n, int m)
+static int filter_active(double *x, double *P, const double *H, const double *v,
+                         const double *R, int n, int m, const uint8_t *active)
 {
     double *x_,*xp_,*P_,*Pp_,*H_;
     int i,j,k,info,*ix;
     
-    ix=imat(n,1); for (i=k=0;i<n;i++) if (x[i]!=0.0&&P[i+i*n]>0.0) ix[k++]=i;
+    ix=imat(n,1);
+    for (i=k=0;i<n;i++) {
+        if (active?active[i]:(x[i]!=0.0&&P[i+i*n]>0.0)) ix[k++]=i;
+    }
+    if (active&&!k) {
+        free(ix);
+        return 0;
+    }
     x_=mat(k,1); xp_=mat(k,1); P_=mat(k,k); Pp_=mat(k,k); H_=mat(k,m);
     for (i=0;i<k;i++) {
         x_[i]=x[ix[i]];
@@ -1319,12 +1326,25 @@ extern int filter(double *x, double *P, const double *H, const double *v,
         for (j=0;j<m;j++) H_[i+j*k]=H[ix[i]+j*n];
     }
     info=filter_(x_,P_,H_,v,R,k,m,xp_,Pp_);
-    for (i=0;i<k;i++) {
+    /* The masked path publishes a posterior only when the solve succeeds. */
+    for (i=0;(!active||!info)&&i<k;i++) {
         x[ix[i]]=xp_[i];
         for (j=0;j<k;j++) P[ix[i]+ix[j]*n]=Pp_[i+j*k];
     }
     free(ix); free(x_); free(xp_); free(P_); free(Pp_); free(H_);
     return info;
+}
+
+extern int filter(double *x, double *P, const double *H, const double *v,
+                  const double *R, int n, int m)
+{
+    return filter_active(x,P,H,v,R,n,m,NULL);
+}
+
+extern int filter_mask(double *x, double *P, const double *H, const double *v,
+                       const double *R, int n, int m, const uint8_t *active)
+{
+    return filter_active(x,P,H,v,R,n,m,active);
 }
 /* smoother --------------------------------------------------------------------
 * combine forward and backward filters by fixed-interval smoother as follows:
