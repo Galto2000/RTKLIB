@@ -43,7 +43,7 @@
 *                            use API sat2freq() to get carrier frequency
 *                            use integer types in stdint.h
 *-----------------------------------------------------------------------------*/
-#include "rtklib.h"
+#include "precise_clock.h"
 
 #define MIN_INT_RESET   30000   /* mininum interval of reset command (ms) */
 
@@ -393,12 +393,40 @@ static int decoderaw(rtksvr_t *svr, int index)
     
     return fobs;
 }
+/* Retain a known break when its explicitly identified series is used by
+ * the replacement and its epoch falls within the replacement's evaluation
+ * window. This includes endpoint holds up to PRECISE_MAXDTE beyond the
+ * numerical coverage in either direction. Keep the original satellite ID,
+ * including through a temporary satellite outage within that window. Older
+ * events outside the window and events from other series expire from this
+ * product. Automatic IDs are local to a load and cannot establish continuity.
+ * The active product stays untouched until the staged merge succeeds. */
+static int retain_clock_events(precise_clock_events_t *dest,
+                               const precise_clock_events_t *active,
+                               uint32_t series, gtime_t first, gtime_t last)
+{
+    const precise_clock_event_t *event;
+    double limit=PRECISE_MAXDTE+PRECISE_CLOCK_TIME_TOL;
+    int i;
+
+    if (!series) return 1;
+    for (i=0;i<active->n;i++) {
+        event=active->data+i;
+        if (event->series!=series||timediff(first,event->time)>limit||
+            timediff(event->time,last)>limit) continue;
+        if (!precise_event_add(dest,event->time,event->sat,event->series)) return 0;
+    }
+    precise_event_sort(dest);
+    return 1;
+}
 /* decode download file ------------------------------------------------------*/
 static void decodefile(rtksvr_t *svr, int index)
 {
     nav_t nav={0};
     char file[1024];
-    int nb;
+    const char *why;
+    uint32_t series;
+    int nb,format,have_grid;
     
     tracet(4,"decodefile: index=%d\n",index);
     
@@ -410,43 +438,82 @@ static void decodefile(rtksvr_t *svr, int index)
         rtksvrunlock(svr);
         return;
     }
+    if (nb-2>=(int)sizeof(file)) {
+        svr->nb[index]=0;
+        rtksvrunlock(svr);
+        tracet(1,"precise product path too long\n");
+        return;
+    }
     strncpy(file,(char *)svr->buff[index],nb-2); file[nb-2]='\0';
     svr->nb[index]=0;
-    
+    format=svr->format[index];
+    if (format==STRFMT_SP3) {
+        have_grid=precise_grid_inherit(&nav.sp3_events,&svr->nav.sp3_events);
+    }
+    else if (format==STRFMT_RNXCLK) {
+        have_grid=precise_grid_inherit(&nav.clk_events,&svr->nav.clk_events);
+    }
+    else have_grid=1;
     rtksvrunlock(svr);
+    if (!have_grid) {
+        tracet(1,"cannot stage precise product grid configuration\n");
+        return;
+    }
     
-    if (svr->format[index]==STRFMT_SP3) { /* precise ephemeris */
+    if (format==STRFMT_SP3) { /* precise ephemeris */
         
         /* read sp3 precise ephemeris */
-        readsp3(file,&nav,0);
-        if (nav.ne<=0) {
-            tracet(1,"sp3 file read error: %s\n",file);
+        if (precise_load_sp3(file,&nav,0,&series,&why)<=0) {
+            tracet(1,"sp3 file read error: %s (%s)\n",file,why);
+            freenav(&nav,0x08);
+            return;
+        }
+        if (!precise_has_orbit(&nav)) {
+            tracet(1,"sp3 file has no usable orbit for replacement: %s\n",file);
+            freenav(&nav,0x08);
             return;
         }
         /* update precise ephemeris */
         rtksvrlock(svr);
         
-        if (svr->nav.peph) free(svr->nav.peph);
+        if (!retain_clock_events(&nav.sp3_events,&svr->nav.sp3_events,series,
+                                 nav.peph[0].time,nav.peph[nav.ne-1].time)) {
+            rtksvrunlock(svr);
+            tracet(1,"cannot retain active SP3 clock events: %s\n",file);
+            freenav(&nav,0x08);
+            return;
+        }
+        freenav(&svr->nav,0x08);
         svr->nav.ne=svr->nav.nemax=nav.ne;
         svr->nav.peph=nav.peph;
+        svr->nav.sp3_events=nav.sp3_events;
         svr->ftime[index]=utc2gpst(timeget());
         strcpy(svr->files[index],file);
         
         rtksvrunlock(svr);
     }
-    else if (svr->format[index]==STRFMT_RNXCLK) { /* precise clock */
+    else if (format==STRFMT_RNXCLK) { /* precise clock */
         
         /* read rinex clock */
-        if (readrnxc(file,&nav)<=0) {
-            tracet(1,"rinex clock file read error: %s\n",file);
+        if (precise_load_clk(file,&nav,&series,&why)<=0) {
+            tracet(1,"rinex clock file read error: %s (%s)\n",file,why);
+            freenav(&nav,0x10);
             return;
         }
         /* update precise clock */
         rtksvrlock(svr);
         
-        if (svr->nav.pclk) free(svr->nav.pclk);
+        if (!retain_clock_events(&nav.clk_events,&svr->nav.clk_events,series,
+                                 nav.pclk[0].time,nav.pclk[nav.nc-1].time)) {
+            rtksvrunlock(svr);
+            tracet(1,"cannot retain active CLK events: %s\n",file);
+            freenav(&nav,0x10);
+            return;
+        }
+        freenav(&svr->nav,0x10);
         svr->nav.nc=svr->nav.ncmax=nav.nc;
         svr->nav.pclk=nav.pclk;
+        svr->nav.clk_events=nav.clk_events;
         svr->ftime[index]=utc2gpst(timeget());
         strcpy(svr->files[index],file);
         
@@ -771,6 +838,8 @@ extern void rtksvrfree(rtksvr_t *svr)
     free(svr->nav.eph );
     free(svr->nav.geph);
     free(svr->nav.seph);
+    free(svr->nav.sp3_events.data);
+    free(svr->nav.clk_events.data);
     for (i=0;i<3;i++) for (j=0;j<MAXOBSBUF;j++) {
         free(svr->obs[i][j].data);
     }

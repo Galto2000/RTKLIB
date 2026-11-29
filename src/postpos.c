@@ -44,7 +44,7 @@
 *                            delete function to use L2 instead of L5 PCV
 *                            writing solution file in binary mode
 *-----------------------------------------------------------------------------*/
-#include "rtklib.h"
+#include "precise_clock.h"
 
 #define MIN(x,y)    ((x)<(y)?(x):(y))
 #define SQRT(x)     ((x)<=0.0||(x)!=(x)?0.0:sqrt(x))
@@ -520,8 +520,54 @@ static void combres(FILE *fp, const prcopt_t *popt, const solopt_t *sopt)
         outsol(fp,&sol,rb,sopt);
     }
 }
+static int read_requested_precise(const char *file, int kind, nav_t *nav)
+{
+    const char *why;
+
+    if ((kind==1&&precise_load_sp3(file,nav,0,NULL,&why)<=0)||
+        (kind==2&&precise_load_clk(file,nav,NULL,&why)<=0)) {
+        showmsg("error : rejected requested %s product %s (%s)",
+                kind==1?"SP3":"CLK",file,why);
+        return 0;
+    }
+    return 1;
+}
+
+/* Unqualified wildcards can include ordinary RINEX and both precise types.
+ * Recognize the matched files individually, just as for explicit paths. */
+static int read_precise_pattern(const char *pattern, nav_t *nav)
+{
+    char *paths[MAXEXFILE];
+    int i,j,n=0,ok=1,kind=precise_product_type(pattern);
+
+    if (kind||!strchr(pattern,'*')) return read_requested_precise(pattern,kind,nav);
+    if (strlen(pattern)>=1022) {
+        showmsg("error : precise product wildcard path is too long");
+        return 0;
+    }
+    for (i=0;i<MAXEXFILE;i++) {
+        if (!(paths[i]=(char *)malloc(1024))) {
+            ok=0;
+            break;
+        }
+    }
+    if (ok) {
+        n=expath(pattern,paths,MAXEXFILE);
+        if (n==MAXEXFILE) ok=0;
+        else for (j=0;j<n&&ok;j++) {
+            ok=read_requested_precise(paths[j],precise_product_type(paths[j]),nav);
+        }
+    }
+    else showmsg("error : cannot allocate wildcard input paths");
+    if (ok==0&&i==MAXEXFILE&&n==MAXEXFILE) {
+        showmsg("error : too many input paths for precise product wildcard %s",pattern);
+    }
+    while (i>0) free(paths[--i]);
+    return ok;
+}
+
 /* read prec ephemeris, sbas data, tec grid and open rtcm --------------------*/
-static void readpreceph(char **infile, int n, const prcopt_t *prcopt,
+static int readpreceph(char **infile, int n, const prcopt_t *prcopt,
                         nav_t *nav, sbs_t *sbs)
 {
     seph_t seph0={0};
@@ -534,15 +580,10 @@ static void readpreceph(char **infile, int n, const prcopt_t *prcopt,
     nav->nc=nav->ncmax=0;
     sbs->n =sbs->nmax =0;
     
-    /* read precise ephemeris files */
+    /* Ordinary RINEX input and rejected requested products are distinct. */
     for (i=0;i<n;i++) {
         if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
-        readsp3(infile[i],nav,0);
-    }
-    /* read precise clock files */
-    for (i=0;i<n;i++) {
-        if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
-        readrnxc(infile[i],nav);
+        if (!read_precise_pattern(infile[i],nav)) return 0;
     }
     /* read sbas message files */
     for (i=0;i<n;i++) {
@@ -554,7 +595,8 @@ static void readpreceph(char **infile, int n, const prcopt_t *prcopt,
     if (!(nav->seph=(seph_t *)malloc(sizeof(seph_t)*nav->ns))) {
          showmsg("error : sbas ephem memory allocation");
          trace(1,"error : sbas ephem memory allocation");
-         return;
+         nav->ns=nav->nsmax=0;
+         return 0;
     }
     for (i=0;i<nav->ns;i++) nav->seph[i]=seph0;
     
@@ -569,6 +611,7 @@ static void readpreceph(char **infile, int n, const prcopt_t *prcopt,
             break;
         }
     }
+    return 1;
 }
 /* free prec ephemeris and sbas data -----------------------------------------*/
 static void freepreceph(nav_t *nav, sbs_t *sbs)
@@ -577,8 +620,7 @@ static void freepreceph(nav_t *nav, sbs_t *sbs)
     
     trace(3,"freepreceph:\n");
     
-    free(nav->peph); nav->peph=NULL; nav->ne=nav->nemax=0;
-    free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;
+    freenav(nav,0x18);
     free(nav->seph); nav->seph=NULL; nav->ns=nav->nsmax=0;
     free(sbs->msgs); sbs->msgs=NULL; sbs->n =sbs->nmax =0;
     for (i=0;i<nav->nt;i++) {
@@ -588,6 +630,7 @@ static void freepreceph(nav_t *nav, sbs_t *sbs)
     free(nav->tec ); nav->tec =NULL; nav->nt=nav->ntmax=0;
     
     if (fp_rtcm) fclose(fp_rtcm);
+    fp_rtcm=NULL;
     free_rtcm(&rtcm);
 }
 /* read obs and nav data -----------------------------------------------------*/
@@ -1087,7 +1130,10 @@ static int execses_b(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
     trace(3,"execses_b: n=%d outfile=%s\n",n,outfile);
     
     /* read prec ephemeris and sbas data */
-    readpreceph(infile,n,popt,&navs,&sbss);
+    if (!readpreceph(infile,n,popt,&navs,&sbss)) {
+        freepreceph(&navs,&sbss);
+        return -1;
+    }
     
     for (i=0;i<n;i++) if (strstr(infile[i],"%b")) break;
     
@@ -1253,7 +1299,7 @@ extern int postpos(gtime_t ts, gtime_t te, double ti, double tu,
             stat=execses_b(tts,tte,ti,popt,sopt,fopt,flag,ifile,index,nf,ofile,
                            rov,base);
             
-            if (stat==1) break;
+            if (stat==1||stat<0) break;
         }
         for (i=0;i<MAXINFILE;i++) free(ifile[i]);
     }

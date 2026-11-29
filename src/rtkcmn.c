@@ -147,6 +147,7 @@
 #include <stdarg.h>
 #include <ctype.h>
 #include <errno.h>
+#include <ctype.h>
 #ifndef WIN32
 #include <dirent.h>
 #include <time.h>
@@ -154,7 +155,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #endif
-#include "rtklib.h"
+#include "precise_clock.h"
+#include <errno.h>
+#include <ctype.h>
 
 /* constants -----------------------------------------------------------------*/
 
@@ -1396,6 +1399,403 @@ extern double str2num(const char *s, int i, int n)
     *p='\0';
     return sscanf(str,"%lf",&value)==1?value:0.0;
 }
+/* Fixed-width precise-product fields must distinguish a valid zero
+ * from missing or malformed text. Keep the general str2num API unchanged. */
+int clock_field(const char *line, int offset, int width, double *value)
+{
+    char field[32],*end;
+    double decoded;
+    int i;
+
+    if (width>=(int)sizeof(field)||strlen(line)<(size_t)(offset+width)) return 0;
+    memcpy(field,line+offset,width);
+    field[width]='\0';
+    for (i=0;i<width;i++) {
+        if (field[i]=='D'||field[i]=='d') field[i]='E';
+        if (!strchr("0123456789+-.Ee ",field[i])) return 0;
+    }
+    errno=0;
+    decoded=strtod(field,&end);
+    if (end==field||errno==ERANGE||!CLOCK_FINITE(decoded)) return 0;
+    while (*end==' ') end++;
+    if (*end) return 0;
+    *value=decoded;
+    return 1;
+}
+
+/* Precise integer fields are right-aligned decimal integers. Keep this
+ * lexical validation separate from the real-number product fields. */
+int precise_integer_field(const char *line, int offset, int width, int *value)
+{
+    int i=0,n=0;
+    const char *field=line+offset;
+    if (strlen(line)<(size_t)(offset+width)) return 0;
+    while (i<width&&field[i]==' ') i++;
+    if (i==width) return 0;
+    for (;i<width;i++) {
+        if (field[i]<'0'||field[i]>'9'||n>(INT_MAX-(field[i]-'0'))/10) return 0;
+        n=n*10+field[i]-'0';
+    }
+    *value=n;
+    return 1;
+}
+
+/* Identify the on-disk identifier independently of satno()/satid2no().
+ * Supported builds map a subset of the identifiers permitted by the formats.
+ * SP3 permits additional letter designators for other satellite types. */
+int precise_satellite_id(const char *id, int sp3)
+{
+    if (id[1]<'0'||id[1]>'9'||id[2]<'0'||id[2]>'9'||
+        (id[1]=='0'&&id[2]=='0')) return 0;
+    return sp3?(id[0]>='A'&&id[0]<='Z'):id[0]&&strchr("GREJCIS",id[0]);
+}
+
+/* -1: unknown or inconsistent, 0: known absent, 1: usable sample. */
+int clock_metadata(uint8_t flags, uint32_t series, double bias, double sigma)
+{
+    if (!(flags&PRECISE_CLK_KNOWN)||
+        (flags&~(PRECISE_CLK_KNOWN|PRECISE_CLK_PRESENT|PRECISE_CLK_BREAK_BEFORE|
+                 PRECISE_CLK_GRID_UTC))) {
+        return -1;
+    }
+    if (!(flags&PRECISE_CLK_PRESENT)) {
+        return !series||(flags&PRECISE_CLK_BREAK_BEFORE)?0:-1;
+    }
+    return series&&CLOCK_FINITE(bias)&&CLOCK_FINITE(sigma)&&sigma>=0.0?1:-1;
+}
+
+int clock_series_config(const char *name, uint32_t *series)
+{
+    const char *text=getenv(name);
+    unsigned long value;
+    char *end;
+
+    *series=0;
+    if (!text||!*text) return 1;
+    errno=0;
+    value=strtoul(text,&end,10);
+    if (*text<'0'||*text>'9'||*end||errno==ERANGE||
+        !value||value>=CLOCK_AUTO_ID) {
+        trace(2,"invalid %s clock series ID\n",name);
+        return 0;
+    }
+    *series=(uint32_t)value;
+    return 1;
+}
+/* Product dates contain a four-digit calendar year. Reject out-of-range
+ * fields before epoch2time can normalize a malformed timestamp. */
+int precise_epoch(const char *line, int offset, int width, gtime_t *time, int *leap)
+{
+    double ep[6];
+    int month,year,days;
+    static const int month_days[]={31,28,31,30,31,30,31,31,30,31,30,31};
+    char field[32],tail;
+
+    if (width>=(int)sizeof(field)||strlen(line)<(size_t)(offset+width)) return 0;
+    memcpy(field,line+offset,width);
+    field[width]='\0';
+    if (sscanf(field,"%lf %lf %lf %lf %lf %lf %c",
+               ep,ep+1,ep+2,ep+3,ep+4,ep+5,&tail)!=6||
+        !(ep[0]>=1970.0&&ep[0]<=2099.0)||ep[0]!=floor(ep[0])||
+        !(ep[1]>=1.0&&ep[1]<=12.0)||ep[1]!=floor(ep[1])||
+        !(ep[3]>=0.0&&ep[3]<24.0)||ep[3]!=floor(ep[3])||
+        !(ep[4]>=0.0&&ep[4]<60.0)||ep[4]!=floor(ep[4])||
+        !(ep[5]>=0.0&&ep[5]<61.0)) return 0;
+    year=(int)ep[0];
+    month=(int)ep[1];
+    days=month_days[month-1]+(month==2&&year%4==0);
+    if (!(ep[2]>=1.0&&ep[2]<=(double)days)||ep[2]!=floor(ep[2])) return 0;
+    if (ep[5]>=60.0&&(!leap||ep[3]!=23.0||ep[4]!=59.0)) return 0;
+    if (leap) *leap=ep[5]>=60.0;
+    *time=epoch2time(ep);
+    return 1;
+}
+
+/* epoch2time represents 23:59:60 with the next day's civil coordinate.
+ * Resolve that label before using GPST for ordering or physical evaluation. */
+int precise_epoch_gpst(gtime_t *time, int utc, int leap)
+{
+    gtime_t before,after;
+    if (!utc) return !leap;
+    after=utc2gpst(*time);
+    if (leap) {
+        before=utc2gpst(timeadd(*time,-1.0));
+        if (timediff(after,before)!=2.0) return 0;
+        after=timeadd(after,-1.0);
+    }
+    *time=after;
+    return 1;
+}
+
+/* Conventional suffixes also identify unreadable requested inputs. */
+int precise_product_type(const char *file)
+{
+    char name[1024],line[128],*ext;
+    size_t i,n=strlen(file);
+    FILE *fp;
+
+    if (n>=sizeof(name)) return 0;
+    for (i=0;i<=n;i++) name[i]=(char)tolower((unsigned char)file[i]);
+    ext=strrchr(name,'.');
+    if (ext&&(!strcmp(ext,".gz")||!strcmp(ext,".z")||!strcmp(ext,".zip"))) {
+        *ext='\0';
+        ext=strrchr(name,'.');
+    }
+    if (ext) {
+        if (!strcmp(ext,".sp3")||!strncmp(ext,".eph",4)) return 1;
+        if (!strcmp(ext,".clk")||(strlen(ext)==4&&isdigit((unsigned char)ext[1])&&
+            isdigit((unsigned char)ext[2])&&ext[3]=='c')) return 2;
+    }
+    if (!(fp=fopen(file,"r"))) return 0;
+    line[0]='\0';
+    if (!fgets(line,sizeof(line),fp)) line[0]='\0';
+    fclose(fp);
+    if (strlen(line)>=3&&line[0]=='#'&&(line[2]=='P'||line[2]=='V')) return 1;
+    if (strlen(line)>60&&strstr(line+60,"RINEX VERSION / TYPE")&&
+        (line[20]=='C'||line[21]=='C')) return 2;
+    return 0;
+}
+
+/* The public event list is the front of one loader-owned allocation. Its
+ * private tail holds explicit series declarations independently of winning
+ * numerical samples. Ownership, the base pointer and public layouts stay the
+ * same, including when an overlap replaces every visible sample of a series.
+ * A zero-event list can still own declarations. */
+typedef union {
+    int count;
+    struct {
+        gtime_t origin; /* civil tag for UTC, GPST tag otherwise */
+        double interval;
+        uint32_t series;
+        int utc;
+    } grid;
+} precise_grid_entry_t;
+
+static precise_grid_entry_t *grid_entries(const precise_clock_events_t *events)
+{
+    return (precise_grid_entry_t *)(void *)(events->data+events->capacity);
+}
+
+static size_t metadata_size(int capacity, int grids)
+{
+    size_t bytes,entries=(size_t)grids+1;
+    if ((size_t)capacity>SIZE_MAX/sizeof(precise_clock_event_t)) return 0;
+    bytes=(size_t)capacity*sizeof(precise_clock_event_t);
+    if (entries>(SIZE_MAX-bytes)/sizeof(precise_grid_entry_t)) return 0;
+    return bytes+entries*sizeof(precise_grid_entry_t);
+}
+
+static int reserve_metadata(precise_clock_events_t *events, int capacity, int grids)
+{
+    precise_clock_event_t *data;
+    int old_capacity=events->capacity;
+    int have_data=events->data!=NULL;
+    int old_grids=have_data?grid_entries(events)[0].count:0;
+    size_t bytes=metadata_size(capacity,grids);
+
+    if (!bytes||!(data=(precise_clock_event_t *)realloc(events->data,bytes))) return 0;
+    if (have_data&&capacity!=old_capacity) {
+        memmove(data+capacity,data+old_capacity,(old_grids+1)*sizeof(precise_grid_entry_t));
+    }
+    events->data=data;
+    events->capacity=capacity;
+    grid_entries(events)[0].count=grids;
+    return 1;
+}
+
+int precise_metadata_copy(precise_clock_events_t *dest, const precise_clock_events_t *src)
+{
+    size_t bytes;
+    if (!src->data) return !src->n&&!src->capacity;
+    bytes=metadata_size(src->capacity,grid_entries(src)[0].count);
+    if (!bytes||!(dest->data=(precise_clock_event_t *)malloc(bytes))) return 0;
+    memcpy(dest->data,src->data,bytes);
+    dest->capacity=src->capacity;
+    dest->n=src->n;
+    return 1;
+}
+
+/* Stage persistent explicit grid declarations before reading a live product.
+ * The server merges applicable events after it knows the new coverage. */
+int precise_grid_inherit(precise_clock_events_t *dest, const precise_clock_events_t *src)
+{
+    const precise_grid_entry_t *old;
+    precise_grid_entry_t *entries;
+    int i,n=0;
+
+    if (!src->data) return 1;
+    old=grid_entries(src);
+    for (i=1;i<=old[0].count;i++) {
+        if (old[i].grid.series<CLOCK_AUTO_ID) n++;
+    }
+    if (!n) return 1;
+    if (!reserve_metadata(dest,0,n)) return 0;
+    entries=grid_entries(dest);
+    for (i=1,n=0;i<=old[0].count;i++) {
+        if (old[i].grid.series<CLOCK_AUTO_ID) entries[++n]=old[i];
+    }
+    return 1;
+}
+
+/* Quantize a relative time to the explicitly declared cadence. Comparing a
+ * remainder in seconds avoids cancellation of absolute calendar tags. The
+ * tolerance represents the input tag resolution (8 SP3 or 6 CLK decimals)
+ * plus floating-point arithmetic error in the relative span. */
+int precise_grid_steps(gtime_t origin, gtime_t time, double interval, double resolution,
+                       double *steps)
+{
+    double span=timediff(time,origin);
+    double n=floor(span/interval+0.5),delta=span-n*interval;
+    *steps=n;
+    return CLOCK_FINITE(n)&&fabs(delta)<=resolution+DBL_EPSILON*(fabs(span)+fabs(n*interval));
+}
+
+uint32_t precise_metadata_max_series(const precise_clock_events_t *events)
+{
+    const precise_grid_entry_t *entries;
+    uint32_t series=CLOCK_AUTO_ID;
+    int i;
+
+    if (!events->data) return series;
+    entries=grid_entries(events);
+    for (i=1;i<=entries[0].count;i++) {
+        if (entries[i].grid.series>series) series=entries[i].grid.series;
+    }
+    for (i=0;i<events->n;i++) {
+        if (events->data[i].series>series) series=events->data[i].series;
+    }
+    return series;
+}
+
+static const precise_grid_entry_t *find_grid(const precise_clock_events_t *events,
+                                              uint32_t series)
+{
+    const precise_grid_entry_t *entries;
+    int i;
+
+    if (!events->data) return NULL;
+    entries=grid_entries(events);
+    for (i=1;i<=entries[0].count;i++) {
+        if (entries[i].grid.series==series) return entries+i;
+    }
+    return NULL;
+}
+
+int precise_grid_declare(precise_clock_events_t *events, gtime_t origin, int utc,
+                         double interval, uint32_t series, double resolution, const char **why)
+{
+    const precise_grid_entry_t *existing=find_grid(events,series);
+    precise_grid_entry_t *entry;
+    double steps;
+    int n=events->data?grid_entries(events)[0].count:0;
+
+    if (existing) {
+        if (existing->grid.interval!=interval||existing->grid.utc!=utc||
+            (interval>0.0&&!precise_grid_steps(existing->grid.origin,origin,interval,
+                                               resolution,&steps))) {
+            *why="conflicting clock grid interval, phase or time system for series";
+            trace(1,"%s: %u\n",*why,series);
+            return 0;
+        }
+        return 1;
+    }
+    if (series>=CLOCK_AUTO_ID&&interval==0.0) return 1;
+    if (n==INT_MAX||!reserve_metadata(events,events->capacity,n+1)) {
+        *why="cannot allocate clock grid metadata";
+        return 0;
+    }
+    entry=grid_entries(events)+n+1;
+    entry->grid.origin=origin;
+    entry->grid.interval=interval;
+    entry->grid.series=series;
+    entry->grid.utc=utc;
+    return 1;
+}
+
+/* Compare the two endpoint slot numbers on an established grid. Relative
+ * timestamp rounding can give each tag a different error, so rounding the
+ * pair's span alone is insufficient. Caller-built arrays can lack a stored
+ * origin. Their metadata demonstrates a grid only when the pair aligns. */
+int precise_grid_span(const precise_clock_events_t *events, uint32_t series, gtime_t left,
+                      gtime_t right, double interval, double resolution, double *steps)
+{
+    const precise_grid_entry_t *entry=find_grid(events,series);
+    double a,b;
+
+    if (!entry) return precise_grid_steps(left,right,interval,resolution,steps);
+    if (entry->grid.interval!=interval||
+        !precise_grid_steps(entry->grid.origin,left,interval,resolution,&a)||
+        !precise_grid_steps(entry->grid.origin,right,interval,resolution,&b)) return -1;
+    *steps=b-a;
+    return 1;
+}
+
+int precise_event_add(precise_clock_events_t *events, gtime_t time, int sat, uint32_t series)
+{
+    precise_clock_event_t *data;
+    int grids;
+
+    if (events->n==events->capacity) {
+        grids=events->data?grid_entries(events)[0].count:0;
+        if (events->capacity>INT_MAX-64||
+            !reserve_metadata(events,events->capacity+64,grids)) return 0;
+    }
+    data=events->data+events->n++;
+    data->time=time;
+    data->sat=sat;
+    data->series=series;
+    return 1;
+}
+
+static int cmp_precise_event(const void *a, const void *b)
+{
+    const precise_clock_event_t *left=(const precise_clock_event_t *)a;
+    const precise_clock_event_t *right=(const precise_clock_event_t *)b;
+    double dt=timediff(left->time,right->time);
+    if (dt) return dt<0.0?-1:1;
+    if (left->sat!=right->sat) return left->sat-right->sat;
+    return (left->series>right->series)-(left->series<right->series);
+}
+
+void precise_event_sort(precise_clock_events_t *events)
+{
+    int i,n=1;
+    if (events->n<2) return;
+    qsort(events->data,events->n,sizeof(*events->data),cmp_precise_event);
+    for (i=1;i<events->n;i++) {
+        if (cmp_precise_event(events->data+n-1,events->data+i)) {
+            events->data[n++]=events->data[i];
+        }
+    }
+    events->n=n;
+}
+
+int precise_event_between(const precise_clock_events_t *events, gtime_t left,
+                          gtime_t right, int sat, uint32_t series)
+{
+    int lo=0,hi=events->n,mid,i;
+    const precise_clock_event_t *data=events->data;
+    while (lo<hi) {
+        mid=lo+(hi-lo)/2;
+        if (timediff(data[mid].time,left)<=PRECISE_CLOCK_TIME_TOL) lo=mid+1;
+        else hi=mid;
+    }
+    for (i=lo;i<events->n&&timediff(data[i].time,right)<=PRECISE_CLOCK_TIME_TOL;i++) {
+        if (data[i].sat==sat&&data[i].series==series) return 1;
+    }
+    return 0;
+}
+
+int precise_buffer_copy(void **dest, const void *src, int count, size_t size)
+{
+    *dest=NULL;
+    if (!count) return 1;
+    if (count<0||!src||(size_t)count>SIZE_MAX/size||
+        !(*dest=malloc(count*size))) return 0;
+    memcpy(*dest,src,count*size);
+    return 1;
+}
+
 /* string to time --------------------------------------------------------------
 * convert substring in string to gtime_t struct
 * args   : char   *s        I   string ("... yyyy mm dd hh mm ss ...")
@@ -3014,8 +3414,14 @@ extern void freenav(nav_t *nav, int opt)
     if (opt&0x01) {free(nav->eph ); nav->eph =NULL; nav->n =nav->nmax =0;}
     if (opt&0x02) {free(nav->geph); nav->geph=NULL; nav->ng=nav->ngmax=0;}
     if (opt&0x04) {free(nav->seph); nav->seph=NULL; nav->ns=nav->nsmax=0;}
-    if (opt&0x08) {free(nav->peph); nav->peph=NULL; nav->ne=nav->nemax=0;}
-    if (opt&0x10) {free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;}
+    if (opt&0x08) {
+        free(nav->peph); nav->peph=NULL; nav->ne=nav->nemax=0;
+        free(nav->sp3_events.data); memset(&nav->sp3_events,0,sizeof(nav->sp3_events));
+    }
+    if (opt&0x10) {
+        free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;
+        free(nav->clk_events.data); memset(&nav->clk_events,0,sizeof(nav->clk_events));
+    }
     if (opt&0x20) {free(nav->alm ); nav->alm =NULL; nav->na=nav->namax=0;}
     if (opt&0x40) {free(nav->tec ); nav->tec =NULL; nav->nt=nav->ntmax=0;}
 }

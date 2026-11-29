@@ -48,7 +48,7 @@
 *                           use integer types in stdint.h
 *-----------------------------------------------------------------------------*/
 #include <stdarg.h>
-#include "rtklib.h"
+#include "precise_clock.h"
 
 /* constants/macros ----------------------------------------------------------*/
 
@@ -1214,7 +1214,7 @@ static double intpres(gtime_t time, const obsd_t *obs, int n, const nav_t *nav,
     ttb=timediff(time,obsb[0].time);
     if (fabs(ttb)>opt->maxtdiff*2.0||ttb==tt) return tt;
     
-    satposs(time,obsb,nb,nav,opt->sateph,rs,dts,var,svh);
+    satposs_arrays(time,obsb,nb,nav,opt->sateph,rs,dts,var,svh,NULL);
     
     if (!zdres(1,obsb,nb,rs,dts,var,svh,nav,rtk->rb,opt,1,yb,e,azel,freq)) {
         return tt;
@@ -1481,7 +1481,7 @@ static int relpos(rtk_t *rtk, const obsd_t *obs, int nu, int nr,
         for (j=1;j<NFREQ;j++) rtk->ssat[i].snr [j]=0;
     }
     /* satellite positions/clocks */
-    satposs(time,obs,n,nav,opt->sateph,rs,dts,var,svh);
+    satposs_arrays(time,obs,n,nav,opt->sateph,rs,dts,var,svh,NULL);
     
     /* UD (undifferenced) residuals for base station */
     if (!zdres(1,obs+nu,nr,rs+nu*6,dts+nu*2,var+nu,svh+nu,nav,rtk->rb,opt,1,

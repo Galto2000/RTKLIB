@@ -629,6 +629,21 @@ typedef struct {        /* GLONASS broadcast ephemeris type */
     double dtaun;       /* delay between L1 and L2 (s) */
 } geph_t;
 
+/* Precise product clock metadata, indexed by sat-1. With KNOWN clear,
+ * the sample has unknown provenance and is invalid when required.
+ * KNOWN alone means unavailable. KNOWN|PRESENT requires a finite bias
+ * (including zero), finite nonnegative sigma, and a nonzero series ID.
+ * BREAK_BEFORE marks a discontinuity before this sample. An SP3 event
+ * may carry a series ID with BREAK_BEFORE even if its bias is absent.
+ * Caller-owned precise arrays must initialize these fields explicitly.
+ * Intervals must be finite and nonnegative. A zero interval means unknown.
+ * Record strides and nav_t ownership fields changed. Rebuild all dependent
+ * binaries/libraries with matching constellation and frequency configuration. */
+#define PRECISE_CLK_KNOWN        0x01
+#define PRECISE_CLK_PRESENT      0x02
+#define PRECISE_CLK_BREAK_BEFORE 0x04
+#define PRECISE_CLK_GRID_UTC     0x08 /* cadence on the UTC civil-time grid */
+
 typedef struct {        /* precise ephemeris type */
     gtime_t time;       /* time (GPST) */
     int index;          /* ephemeris index for multiple files */
@@ -638,6 +653,9 @@ typedef struct {        /* precise ephemeris type */
     float  vst[MAXSAT][4]; /* satellite velocity/clk-rate std (m/s|s/s) */
     float  cov[MAXSAT][3]; /* satellite position covariance (m^2) */
     float  vco[MAXSAT][3]; /* satellite velocity covariance (m^2) */
+    uint32_t clock_series[MAXSAT]; /* nonzero series ID for present clocks */
+    uint8_t clock_flags[MAXSAT];   /* PRECISE_CLK_* flags, indexed by sat-1 */
+    double clock_interval[MAXSAT]; /* authoritative interval (s), zero if unknown */
 } peph_t;
 
 typedef struct {        /* precise clock type */
@@ -645,7 +663,29 @@ typedef struct {        /* precise clock type */
     int index;          /* clock index for multiple files */
     double clk[MAXSAT][1]; /* satellite clock (s) */
     float  std[MAXSAT][1]; /* satellite clock std (s) */
+    uint32_t clock_series[MAXSAT]; /* nonzero series ID for present clocks */
+    uint8_t clock_flags[MAXSAT];   /* PRECISE_CLK_* flags, indexed by sat-1 */
+    double clock_interval[MAXSAT]; /* authoritative interval (s), zero if unknown */
 } pclk_t;
+
+/* Owned by nav_t loaders and released with freenav(). Breaks stay associated
+ * with their original series. Initialize the event containers to zero. */
+typedef struct {
+    gtime_t time;
+    uint32_t series;
+    int sat;
+} precise_clock_event_t;
+
+typedef struct {
+    precise_clock_event_t *data; /* may own grid metadata even when n is zero */
+    int n,capacity;
+} precise_clock_events_t;
+
+/* Explicit discontinuity before this GPST epoch, for one satellite. */
+typedef struct {
+    gtime_t time;
+    int sat;
+} precise_clock_break_t;
 
 typedef struct {        /* SBAS ephemeris type */
     int sat;            /* satellite number */
@@ -798,6 +838,7 @@ typedef struct {        /* navigation data type */
     seph_t *seph;       /* SBAS ephemeris */
     peph_t *peph;       /* precise ephemeris */
     pclk_t *pclk;       /* precise clock */
+    precise_clock_events_t sp3_events,clk_events; /* owned with respective products */
     alm_t *alm;         /* almanac data */
     tec_t *tec;         /* tec grid data */
     erp_t  erp;         /* earth rotation parameters */
@@ -1508,6 +1549,87 @@ EXPORT void geph2pos(gtime_t time, const geph_t *geph, double *rs, double *dts,
                      double *var);
 EXPORT void seph2pos(gtime_t time, const seph_t *seph, double *rs, double *dts,
                      double *var);
+typedef enum {
+    SAT_CLOCK_REJECTED, SAT_CLOCK_ORBIT_ONLY, SAT_CLOCK_BIAS,
+    SAT_CLOCK_BAD_METADATA
+} sat_clock_status_t;
+
+typedef enum {
+    SAT_RATE_UNAVAILABLE, SAT_RATE_COMPLETE, SAT_RATE_AUGMENTED
+} sat_rate_status_t;
+
+typedef enum {
+    SAT_CLOCK_NONE, SAT_CLOCK_BROADCAST, SAT_CLOCK_SP3, SAT_CLOCK_CLK,
+    SAT_CLOCK_SBAS, SAT_CLOCK_SSR_APC, SAT_CLOCK_SSR_COM
+} sat_clock_source_t;
+
+typedef struct {
+    sat_clock_status_t status;
+    sat_rate_status_t rate;
+    sat_clock_source_t source;
+    uint32_t clock_series;         /* precise source ID, zero otherwise */
+    gtime_t time;                  /* evaluated system transmission time (GPST) */
+    double rs[6];                  /* ECEF position and velocity (m, m/s) */
+    double dts[2];                 /* clock bias and drift (s, s/s) */
+    double var;                    /* range error variance (m^2) */
+    int svh;                       /* satellite health, -1 on rejection */
+} sat_state_t;
+
+/* Timed state calls take system transmission time (GPST); they do not
+ * use pseudorange or substitute broadcast clocks for precise outages.
+ * Return value equals state->status. BIAS populates position, velocity,
+ * bias, range variance and health. Drift is usable only with COMPLETE
+ * or AUGMENTED rate status. AUGMENTED preserves the historical SBAS/SSR
+ * approximate rate. ORBIT_ONLY populates precise orbit and orbit variance;
+ * ORBIT_ONLY cannot enter positioning without the batch fallback and clock
+ * fields/health are unusable. REJECTED and BAD_METADATA leave only status,
+ * time and health (-1). State outputs are required for evaluated rows.
+ * Precise epoch arrays used for evaluation must be sorted and unique.
+ * Batch output follows observation order (at most 2*MAXOBS), with
+ * broadcast seed and fallback at a consistent transmission epoch.
+ * The legacy numeric-only APIs reject incomplete clock states and
+ * clear their numeric outputs; legacy satpos/satposs also set health -1. */
+EXPORT sat_clock_status_t peph2pos_state(gtime_t time, int sat, const nav_t *nav,
+                                       int opt, sat_state_t *state);
+EXPORT sat_clock_status_t satpos_state(gtime_t time, gtime_t teph, int sat,
+                                      int ephopt, const nav_t *nav,
+                                      sat_state_t *state);
+EXPORT void satposs_state(gtime_t teph, const obsd_t *obs, int n,
+                          const nav_t *nav, int ephopt, sat_state_t *states);
+/* Positive explicit series IDs (1..2147483647) declare compatible
+ * continuous clock products across files within one product type. Use
+ * the same ID only with authoritative knowledge of continuity, including
+ * at file joins. For a fixed grid, the interval, grid phase and grid time
+ * system must agree. Use different IDs for an intentional cadence change.
+ * Within a CLK series, zero (irregular cadence) and a fixed grid are distinct
+ * configurations. A conflicting append fails without replacing prior data.
+ * Existing detected gaps and events still prevent crossing.
+ * Pass zero to keep files independent until continuity is declared.
+ * Loaders append to initialized nav_t arrays owned by the caller and
+ * allocated for free(). Do not shallow-copy an owning nav_t. An individual
+ * call, including matching wildcard paths in lexicographic order, commits
+ * only on success. Zero means failure/no matching data and preserves
+ * pointers, capacities and contents. Success returns the total epoch
+ * count and can invalidate prior pointers. Sequential calls are separate
+ * transactions; later present duplicates win. SP3 option 4 preserves
+ * duplicate rows for inspection; combine them before evaluating.
+ * SP3-a/b use GPS when undeclared. SP3-c/d require GPS or UTC.
+ * Compact CLK 2.00, 3.00 and 3.02 support GPS time. Missing TIME SYSTEM ID
+ * defaults to GPS for GPS-only files and 3.02 QZSS-only files. A mixed
+ * file must declare GPS.
+ * Normal loaders use RTKLIB_SP3_CLOCK_SERIES and RTKLIB_CLK_CLOCK_SERIES.
+ * readrnxc_grid sets an authoritative interval in seconds (zero if
+ * unknown), and copies optional satellite-specific breaks for an explicit
+ * series. These are GPST discontinuities before the specified epochs.
+ * The legacy CLK loader reads RTKLIB_CLK_INTERVAL in seconds and
+ * RTKLIB_CLK_BREAKS, a text file with GPS-week TOW-seconds satellite-ID
+ * rows. A breaks file requires RTKLIB_CLK_CLOCK_SERIES. Use the cadence
+ * settings only with product-authoritative information. */
+EXPORT int readsp3_series(const char *file, nav_t *nav, int opt, uint32_t series);
+EXPORT int readrnxc_series(const char *file, nav_t *nav, uint32_t series);
+EXPORT int readrnxc_grid(const char *file, nav_t *nav, uint32_t series,
+                       double interval, const precise_clock_break_t *breaks, int nbreaks);
+
 EXPORT int  peph2pos(gtime_t time, int sat, const nav_t *nav, int opt,
                      double *rs, double *dts, double *var);
 EXPORT void satantoff(gtime_t time, const double *rs, int sat, const nav_t *nav,

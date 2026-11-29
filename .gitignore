@@ -19,3 +19,10 @@ __astcache
 # Native point-position regression output
 /test/utest/t_pntpos
 /test/utest/t_pntpos_*.trace
+
+# Native satellite clock regression executables
+/test/utest/t_satclock
+/test/utest/t_satclock_cpp
+/test/utest/t_product_replace
+/test/utest/t_product_matrix
+/test/utest/t_product_disabled

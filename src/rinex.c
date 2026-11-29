@@ -117,7 +117,9 @@
 *                           use intger types in stdint.h
 *                           suppress warnings
 *-----------------------------------------------------------------------------*/
-#include "rtklib.h"
+#include "precise_clock.h"
+#include <limits.h>
+#include <float.h>
 
 /* constants/macros ----------------------------------------------------------*/
 
@@ -1035,7 +1037,7 @@ static int readrnxobs(FILE *fp, gtime_t ts, gtime_t te, double tint,
     uint8_t slips[MAXSAT][NFREQ+NEXOBS]={{0}};
     int i,n,flag=0,stat=0;
     
-    trace(4,"readrnxobs: rcv=%d ver=%.2f tsys=%d\n",rcv,ver,tsys);
+    trace(4,"readrnxobs: rcv=%d ver=%.2f tsys=%d\n",rcv,ver,*tsys);
     
     if (!obs||rcv>MAXRCV) return 0;
     
@@ -1428,59 +1430,141 @@ static int readrnxnav(FILE *fp, const char *opt, double ver, int sys,
     }
     return nav->n>0||nav->ng>0||nav->ns>0;
 }
-/* read RINEX clock ----------------------------------------------------------*/
-static int readrnxclk(FILE *fp, const char *opt, int index, nav_t *nav)
+/* Recognize the supported compact clock header explicitly. The original
+ * GPS-only 2.00 clock format uses GPS time. The compact 3.x specification
+ * permits that default for GPS-only products, and requires a scale for mixed. */
+static int read_clock_header(FILE *fp, char *default_system, const char **why)
 {
-    pclk_t *nav_pclk;
-    gtime_t time;
-    double data[2];
-    int i,j,sat,mask;
-    char buff[MAXRNXLEN],satid[8]="";
-    
-    trace(3,"readrnxclk: index=%d\n", index);
-    
-    if (!nav) return 0;
-    
-    /* set system mask */
-    mask=set_sysmask(opt);
-    
-    while (fgets(buff,sizeof(buff),fp)) {
-        
-        if (str2time(buff,8,26,&time)) {
-            trace(2,"rinex clk invalid epoch: %34.34s\n",buff);
-            continue;
-        }
-        strncpy(satid,buff+3,4);
-        
-        /* only read AS (satellite clock) record */
-        if (strncmp(buff,"AS",2)||!(sat=satid2no(satid))) continue;
-        
-        if (!(satsys(sat,NULL)&mask)) continue;
-        
-        for (i=0,j=40;i<2;i++,j+=20) data[i]=str2num(buff,j,19);
-        
-        if (nav->nc>=nav->ncmax) {
-            nav->ncmax+=1024;
-            if (!(nav_pclk=(pclk_t *)realloc(nav->pclk,sizeof(pclk_t)*(nav->ncmax)))) {
-                trace(1,"readrnxclk malloc error: nmax=%d\n",nav->ncmax);
-                free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;
-                return -1;
-            }
-            nav->pclk=nav_pclk;
-        }
-        if (nav->nc<=0||fabs(timediff(time,nav->pclk[nav->nc-1].time))>1E-9) {
-            nav->nc++;
-            nav->pclk[nav->nc-1].time =time;
-            nav->pclk[nav->nc-1].index=index;
-            for (i=0;i<MAXSAT;i++) {
-                nav->pclk[nav->nc-1].clk[i][0]=0.0;
-                nav->pclk[nav->nc-1].std[i][0]=0.0f;
-            }
-        }
-        nav->pclk[nav->nc-1].clk[sat-1][0]=data[0];
-        nav->pclk[nav->nc-1].std[sat-1][0]=(float)data[1];
+    char buff[MAXRNXLEN],scale[4]="";
+    double version;
+    char system;
+
+    *why="unsupported or malformed RINEX CLK version/header layout";
+    if (!fgets(buff,sizeof(buff),fp)||strlen(buff)<61||
+        !strstr(buff+60,"RINEX VERSION / TYPE")||buff[20]!='C'||
+        !clock_field(buff,0,9,&version)||
+        (version!=2.0&&version!=3.0&&version!=3.02)) {
+        trace(1,"unsupported or malformed RINEX CLK version/header layout\n");
+        return 0;
     }
-    return nav->nc>0;
+    system=buff[40];
+    if (!strchr(" GREJCISM",system)) return 0;
+    *default_system=system=='G'||system==' '?'G':(version==3.02&&system=='J'?'J':'\0');
+    while (fgets(buff,sizeof(buff),fp)) {
+        if (strlen(buff)<=60) continue;
+        if (strstr(buff+60,"TIME SYSTEM ID")) {
+            if (*scale||memcmp(buff+3,"GPS",3)) {
+                *why="unsupported or repeated RINEX CLK time system";
+                trace(1,"unsupported or repeated RINEX CLK time system: %.3s\n",buff+3);
+                return 0;
+            }
+            memcpy(scale,buff+3,3);
+        }
+        if (strstr(buff+60,"END OF HEADER")) {
+            if (*scale||*default_system) {
+                if (*scale) *default_system='\0';
+                return 1;
+            }
+            *why="RINEX CLK requires explicit GPS time for this satellite system";
+            trace(1,"RINEX CLK requires explicit GPS time for this satellite system\n");
+            return 0;
+        }
+    }
+    *why="incomplete RINEX CLK header";
+    trace(1,"incomplete RINEX CLK header\n");
+    return 0;
+}
+
+/* read RINEX clock ----------------------------------------------------------*/
+static int readrnxclk(FILE *fp, const char *opt, int index, nav_t *nav, const char **why)
+{
+    pclk_t *record;
+    gtime_t time;
+    double bias,sigma,value;
+    int count,sat,mask,start,capacity,i,satellite,usable=0;
+    char buff[MAXRNXLEN],satid[5]={0},default_system;
+
+    if (!nav||!read_clock_header(fp,&default_system,why)) return 0;
+    start=nav->nc;
+    mask=set_sysmask(opt);
+    *why="malformed, incomplete or empty RINEX CLK body";
+    while (fgets(buff,sizeof(buff),fp)) {
+        if (strspn(buff," \t\r\n")==strlen(buff)) continue;
+        satellite=!strncmp(buff,"AS ",3);
+        if (!satellite&&strncmp(buff,"AR ",3)&&strncmp(buff,"CR ",3)&&
+            strncmp(buff,"DR ",3)&&strncmp(buff,"MS ",3)) {
+            trace(1,"unexpected RINEX CLK record: %.20s\n",buff);
+            return 0;
+        }
+        if (strlen(buff)<59||(satellite&&buff[6]!=' ')||buff[7]!=' '||
+            !precise_epoch(buff,8,26,&time,NULL)||!precise_integer_field(buff,34,3,&count)||
+            count<1||count>6||!clock_field(buff,40,19,&bias)) {
+            trace(1,"malformed RINEX CLK satellite record: %.59s\n",buff);
+            return 0;
+        }
+        sigma=0.0;
+        if (count>=2&&(!clock_field(buff,60,19,&sigma)||sigma<0.0||sigma>FLT_MAX)) {
+            trace(1,"missing or malformed RINEX CLK bias sigma: %.7s\n",buff);
+            return 0;
+        }
+        /* The continuation buffer is reused. Save the first-line
+         * satellite ID and validate the declared data before publication. */
+        if (satellite) memcpy(satid,buff+3,3);
+        if (count>2) {
+            if (!fgets(buff,sizeof(buff),fp)) {
+                *why="missing RINEX CLK continuation";
+                return 0;
+            }
+            for (i=0;i<count-2;i++) {
+                if (!clock_field(buff,20*i,19,&value)||(i%2&&value<0.0)) {
+                    *why="malformed RINEX CLK continuation";
+                    trace(1,"%s: %.3s\n",*why,satid);
+                    return 0;
+                }
+            }
+        }
+        if (!satellite) continue;
+        if (!precise_satellite_id(satid,0)) {
+            *why="invalid RINEX CLK satellite identifier";
+            trace(1,"%s: %.3s\n",*why,satid);
+            return 0;
+        }
+        if (default_system&&satid[0]!=default_system) {
+            trace(1,"RINEX CLK satellite requires an explicit GPS time system: %.3s\n",satid);
+            return 0;
+        }
+        sat=satid2no(satid);
+        if (nav->nc==start||fabs(timediff(time,nav->pclk[nav->nc-1].time))>=1E-9) {
+            if (nav->nc>=nav->ncmax) {
+                if (nav->ncmax>INT_MAX-1024) return 0;
+                capacity=nav->ncmax+1024;
+                if ((size_t)capacity>SIZE_MAX/sizeof(pclk_t)||
+                    !(record=(pclk_t *)realloc(nav->pclk,sizeof(pclk_t)*capacity))) {
+                    *why="cannot grow RINEX CLK staging storage";
+                    trace(1,"readrnxclk malloc error nmax=%d\n",capacity);
+                    return 0;
+                }
+                nav->pclk=record;
+                nav->ncmax=capacity;
+            }
+            record=nav->pclk+nav->nc++;
+            memset(record,0,sizeof(*record));
+            record->time=time;
+            record->index=index;
+            memset(record->clock_flags,PRECISE_CLK_KNOWN,sizeof(record->clock_flags));
+        }
+        if (!sat||!(satsys(sat,NULL)&mask)) continue;
+        record=nav->pclk+nav->nc-1;
+        record->clk[sat-1][0]=bias;
+        record->std[sat-1][0]=(float)sigma;
+        record->clock_flags[sat-1]|=PRECISE_CLK_PRESENT;
+        usable=1;
+    }
+    if (!ferror(fp)) {
+        if (usable) return 1;
+        *why="RINEX CLK product has no usable satellite clock";
+    }
+    return 0;
 }
 /* read RINEX file -----------------------------------------------------------*/
 static int readrnxfp(FILE *fp, gtime_t ts, gtime_t te, double tint,
@@ -1497,7 +1581,7 @@ static int readrnxfp(FILE *fp, gtime_t ts, gtime_t te, double tint,
     if (!readrnxh(fp,&ver,type,&sys,&tsys,tobs,nav,sta)) return 0;
     
     /* flag=0:except for clock,1:clock */
-    if ((!flag&&*type=='C')||(flag&&*type!='C')) return 0;
+    if (flag||*type=='C') return 0;
     
     /* read RINEX file body */
     switch (*type) {
@@ -1508,7 +1592,6 @@ static int readrnxfp(FILE *fp, gtime_t ts, gtime_t te, double tint,
         case 'H': return readrnxnav(fp,opt,ver,SYS_SBS,nav);
         case 'J': return readrnxnav(fp,opt,ver,SYS_QZS,nav); /* extension */
         case 'L': return readrnxnav(fp,opt,ver,SYS_GAL,nav); /* extension */
-        case 'C': return readrnxclk(fp,opt,index,nav);
     }
     trace(2,"unsupported rinex type ver=%.2f type=%c\n",ver,*type);
     return 0;
@@ -1533,6 +1616,7 @@ static int readrnxfile(const char *file, gtime_t ts, gtime_t te, double tint,
     }
     if (!(fp=fopen(cstat?tmpfile:file,"r"))) {
         trace(2,"rinex file open error: %s\n",cstat?tmpfile:file);
+        if (cstat) remove(tmpfile);
         return 0;
     }
     /* read RINEX file */
@@ -1630,12 +1714,11 @@ static int cmppclk(const void *p1, const void *p2)
 {
     pclk_t *q1=(pclk_t *)p1,*q2=(pclk_t *)p2;
     double tt=timediff(q1->time,q2->time);
-    return tt<-1E-9?-1:(tt>1E-9?1:q1->index-q2->index);
+    return tt<0.0?-1:tt>0.0?1:(q1->index>q2->index)-(q1->index<q2->index);
 }
 /* combine precise clock -----------------------------------------------------*/
 static void combpclk(nav_t *nav)
 {
-    pclk_t *nav_pclk;
     int i,j,k;
     
     trace(3,"combpclk: nc=%d\n",nav->nc);
@@ -1647,22 +1730,17 @@ static void combpclk(nav_t *nav)
     for (i=0,j=1;j<nav->nc;j++) {
         if (fabs(timediff(nav->pclk[i].time,nav->pclk[j].time))<1E-9) {
             for (k=0;k<MAXSAT;k++) {
-                if (nav->pclk[j].clk[k][0]==0.0) continue;
+                if (!(nav->pclk[j].clock_flags[k]&PRECISE_CLK_PRESENT)) continue;
                 nav->pclk[i].clk[k][0]=nav->pclk[j].clk[k][0];
                 nav->pclk[i].std[k][0]=nav->pclk[j].std[k][0];
+                nav->pclk[i].clock_series[k]=nav->pclk[j].clock_series[k];
+                nav->pclk[i].clock_interval[k]=nav->pclk[j].clock_interval[k];
+                nav->pclk[i].clock_flags[k]=nav->pclk[j].clock_flags[k];
             }
         }
         else if (++i<j) nav->pclk[i]=nav->pclk[j];
     }
     nav->nc=i+1;
-    
-    if (!(nav_pclk=(pclk_t *)realloc(nav->pclk,sizeof(pclk_t)*nav->nc))) {
-        free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;
-        trace(1,"combpclk malloc error nc=%d\n",nav->nc);
-        return;
-    }
-    nav->pclk=nav_pclk;
-    nav->ncmax=nav->nc;
     
     trace(4,"combpclk: nc=%d\n",nav->nc);
 }
@@ -1672,39 +1750,183 @@ static void combpclk(nav_t *nav)
 *          nav_t *nav    IO     navigation data    (NULL: no input)
 * return : number of precise clock
 *-----------------------------------------------------------------------------*/
+static int read_clock_file(const char *file, nav_t *nav, const char **why)
+{
+    char path[1024];
+    FILE *fp;
+    int compressed=rtk_uncompress(file,path),result=0;
+
+    *why="cannot open or decompress RINEX CLK product";
+    if (compressed<0) return 0;
+    if ((fp=fopen(compressed?path:file,"r"))) {
+        result=readrnxclk(fp,"",0,nav,why);
+        fclose(fp);
+    }
+    if (compressed) remove(path);
+    return result;
+}
+
+static int read_clock_grid(const char *file, nav_t *nav, uint32_t series,
+                           double interval, const precise_clock_break_t *breaks, int nbreaks,
+                           const char **why)
+{
+    nav_t *work;
+    int i,j,k,n,f,first,index=0,ok=1,result=0;
+    uint32_t automatic,id;
+    char *files[MAXEXFILE];
+    void *copy;
+
+    *why="invalid CLK loader input or cannot allocate staging storage";
+    if (!file||strlen(file)>=1022||!nav||series>=CLOCK_AUTO_ID||!CLOCK_FINITE(interval)||interval<0.0||
+        nbreaks<0||(nbreaks&&(!breaks||!series))) return 0;
+    for (i=0;i<nbreaks;i++) {
+        if (breaks[i].sat<1||breaks[i].sat>MAXSAT||
+            !CLOCK_FINITE(breaks[i].time.sec)||breaks[i].time.sec<0.0||
+            breaks[i].time.sec>=1.0) return 0;
+    }
+    if (!(work=(nav_t *)calloc(1,sizeof(*work)))) return 0;
+    if (!precise_buffer_copy(&copy,nav->pclk,nav->nc,sizeof(*work->pclk))) goto done;
+    work->pclk=(pclk_t *)copy;
+    work->nc=work->ncmax=nav->nc;
+    if (!precise_metadata_copy(&work->clk_events,&nav->clk_events)) goto done;
+    automatic=precise_metadata_max_series(&work->clk_events);
+    for (i=0;i<work->nc;i++) {
+        const pclk_t *record=work->pclk+i;
+        if (record->index>index) index=record->index;
+        for (k=0;k<MAXSAT;k++) {
+            if (clock_metadata(record->clock_flags[k],record->clock_series[k],
+                               record->clk[k][0],record->std[k][0])<0) goto done;
+            if (!nav->clk_events.data&&(record->clock_flags[k]&PRECISE_CLK_PRESENT)&&
+                record->clock_series[k]<CLOCK_AUTO_ID&&
+                !precise_grid_declare(&work->clk_events,record->time,0,record->clock_interval[k],
+                                      record->clock_series[k],1E-6,why)) goto done;
+            if (record->clock_series[k]>automatic) automatic=record->clock_series[k];
+            if (record->clock_flags[k]&PRECISE_CLK_BREAK_BEFORE) {
+                if (!precise_event_add(&work->clk_events,record->time,k+1,
+                                       record->clock_series[k])) goto done;
+            }
+        }
+    }
+    for (i=0;i<nbreaks;i++) {
+        if (!precise_event_add(&work->clk_events,breaks[i].time,breaks[i].sat,series)) goto done;
+    }
+    for (i=0;i<MAXEXFILE;i++) {
+        if (!(files[i]=(char *)malloc(1024))) break;
+    }
+    if (i==MAXEXFILE) {
+        n=expath(file,files,MAXEXFILE);
+        *why="no matching RINEX CLK product";
+        if (n==MAXEXFILE) {n=0; *why="too many wildcard matches for CLK";}
+        for (f=0;f<n&&ok;f++) {
+            first=work->nc;
+            if ((!series&&automatic==UINT32_MAX)||
+                !read_clock_file(files[f],work,why)||
+                work->nc-first>INT_MAX-index) {
+                trace(1,"invalid or incomplete RINEX CLK product: %s\n",files[f]);
+                ok=0;
+                break;
+            }
+            id=series?series:++automatic;
+            for (j=first;j<work->nc&&ok;j++) {
+                if (!precise_grid_declare(&work->clk_events,work->pclk[j].time,0,
+                                          interval,id,1E-6,why)) {
+                    ok=0;
+                    break;
+                }
+                work->pclk[j].index=++index;
+                for (k=0;k<MAXSAT;k++) {
+                    if (work->pclk[j].clock_flags[k]&PRECISE_CLK_PRESENT) {
+                        work->pclk[j].clock_series[k]=id;
+                        work->pclk[j].clock_interval[k]=interval;
+                    }
+                }
+            }
+            if (!ok) trace(1,"%s: %s\n",*why,files[f]);
+        }
+        if (ok&&work->nc>nav->nc) {
+            combpclk(work);
+            precise_event_sort(&work->clk_events);
+            freenav(nav,0x10);
+            nav->pclk=work->pclk; work->pclk=NULL;
+            nav->nc=work->nc; nav->ncmax=work->ncmax;
+            nav->clk_events=work->clk_events;
+            work->clk_events.data=NULL;
+            result=nav->nc;
+        }
+    }
+    while (i>0) free(files[--i]);
+done:
+    freenav(work,0x10);
+    free(work);
+    return result;
+}
+
+extern int readrnxc_grid(const char *file, nav_t *nav, uint32_t series,
+                        double interval, const precise_clock_break_t *breaks, int nbreaks)
+{
+    const char *why;
+    return read_clock_grid(file,nav,series,interval,breaks,nbreaks,&why);
+}
+
+extern int readrnxc_series(const char *file, nav_t *nav, uint32_t series)
+{
+    return readrnxc_grid(file,nav,series,0.0,NULL,0);
+}
+
+int precise_load_clk(const char *file, nav_t *nav, uint32_t *loaded_series,
+                     const char **why)
+{
+    const char *setting=getenv("RTKLIB_CLK_INTERVAL");
+    const char *path=getenv("RTKLIB_CLK_BREAKS");
+    char line[128],id[4],extra;
+    double interval=0.0,tow;
+    uint32_t series;
+    int week,sat,n=0,ok=1,result=0;
+    FILE *fp;
+    precise_clock_events_t events={0};
+    precise_clock_break_t *breaks=NULL;
+
+    *why="invalid RTKLIB_CLK_CLOCK_SERIES";
+    if (!clock_series_config("RTKLIB_CLK_CLOCK_SERIES",&series)) return 0;
+    if (loaded_series) *loaded_series=series;
+    if (setting&&*setting&&
+        (!clock_field(setting,0,(int)strlen(setting),&interval)||interval<=0.0)) {
+        *why="invalid RTKLIB_CLK_INTERVAL";
+        trace(1,"invalid RTKLIB_CLK_INTERVAL\n");
+        return 0;
+    }
+    if (!path||!*path) return read_clock_grid(file,nav,series,interval,NULL,0,why);
+    *why="invalid RTKLIB_CLK_BREAKS file or no explicit CLK series";
+    if (!series||!(fp=fopen(path,"r"))) {
+        trace(1,"RTKLIB_CLK_BREAKS requires a readable file and explicit CLK series\n");
+        return 0;
+    }
+    while (fgets(line,sizeof(line),fp)) {
+        if (sscanf(line,"%d %lf %3s %c",&week,&tow,id,&extra)!=3||
+            week<0||week>9999||!CLOCK_FINITE(tow)||tow<0.0||tow>=604800.0||
+            !(sat=satid2no(id))||
+            !precise_event_add(&events,gpst2time(week,tow),sat,series)) {ok=0; break;}
+    }
+    if (ferror(fp)) ok=0;
+    fclose(fp);
+    if (ok&&events.n) {
+        breaks=(precise_clock_break_t *)malloc(events.n*sizeof(*breaks));
+        if (!breaks) ok=0;
+        else for (n=0;n<events.n;n++) {
+            breaks[n].time=events.data[n].time;
+            breaks[n].sat=events.data[n].sat;
+        }
+    }
+    if (ok) result=read_clock_grid(file,nav,series,interval,breaks,n,why);
+    else trace(1,"invalid RTKLIB_CLK_BREAKS file: %s\n",path);
+    free(breaks);
+    free(events.data);
+    return result;
+}
 extern int readrnxc(const char *file, nav_t *nav)
 {
-    gtime_t t={0};
-    int i,n,index=0,stat=1;
-    char *files[MAXEXFILE]={0},type;
-    
-    trace(3,"readrnxc: file=%s\n",file);
-    
-    for (i=0;i<MAXEXFILE;i++) {
-        if (!(files[i]=(char *)malloc(1024))) {
-            for (i--;i>=0;i--) free(files[i]);
-            return 0;
-        }
-    }
-    /* expand wild-card */
-    n=expath(file,files,MAXEXFILE);
-    
-    /* read rinex clock files */
-    for (i=0;i<n;i++) {
-        if (readrnxfile(files[i],t,t,0.0,"",1,index++,&type,NULL,nav,NULL)) {
-            continue;
-        }
-        stat=0;
-        break;
-    }
-    for (i=0;i<MAXEXFILE;i++) free(files[i]);
-    
-    if (!stat) return 0;
-    
-    /* unique and combine ephemeris and precise clock */
-    combpclk(nav);
-    
-    return nav->nc;
+    const char *why;
+    return precise_load_clk(file,nav,NULL,&why);
 }
 /* initialize RINEX control ----------------------------------------------------
 * initialize RINEX control struct and reallocate memory for observation and

@@ -60,7 +60,7 @@
 *           2020/11/30 1.14 use sat2freq() to get carrier frequency
 *                           use E1-E5b for Galileo iono-free LC
 *-----------------------------------------------------------------------------*/
-#include "rtklib.h"
+#include "precise_clock.h"
 
 #define SQR(x)      ((x)*(x))
 #define SQRT(x)     ((x)<=0.0||(x)!=(x)?0.0:sqrt(x))
@@ -1094,7 +1094,7 @@ extern void pppos(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav)
     udstate_ppp(rtk,obs,n,nav);
     
     /* satellite positions and clocks */
-    satposs(obs[0].time,obs,n,nav,rtk->opt.sateph,rs,dts,var,svh);
+    satposs_arrays(obs[0].time,obs,n,nav,rtk->opt.sateph,rs,dts,var,svh,NULL);
     
     /* exclude measurements of eclipsing satellite (block IIA) */
     if (rtk->opt.posopt[3]) {

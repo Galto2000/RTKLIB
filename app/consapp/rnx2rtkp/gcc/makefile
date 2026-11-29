@@ -73,6 +73,7 @@ tides.o    : $(SRC)/tides.c
 	$(CC) -c $(CFLAGS) $(SRC)/tides.c
 
 rnx2rtkp.o : $(SRC)/rtklib.h
+rtkcmn.o rinex.o rtkpos.o preceph.o pntpos.o ephemeris.o ppp.o postpos.o: $(SRC)/precise_clock.h
 rtkcmn.o   : $(SRC)/rtklib.h
 rinex.o    : $(SRC)/rtklib.h
 rtkpos.o   : $(SRC)/rtklib.h

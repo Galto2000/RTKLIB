@@ -24,7 +24,7 @@
 *                           use API sat2freq() to get carrier frequency
 *                           add output of velocity estimation error in estvel()
 *-----------------------------------------------------------------------------*/
-#include "rtklib.h"
+#include "precise_clock.h"
 
 /* constants/macros ----------------------------------------------------------*/
 
@@ -511,7 +511,8 @@ static int raim_fde(const obsd_t *obs, int n, const double *rs,
 /* range rate residuals ------------------------------------------------------*/
 static int resdop(const obsd_t *obs, int n, const double *rs, const double *dts,
                   const nav_t *nav, const double *rr, const double *x,
-                  const double *azel, const int *vsat, double err, double *v,
+                  const double *azel, const int *vsat, const sat_rate_status_t *rates,
+                  double err, double *v,
                   double *H)
 {
     double freq,rate,pos[3],E[9],a[3],e[3],vs[3],cosel,sig;
@@ -525,7 +526,8 @@ static int resdop(const obsd_t *obs, int n, const double *rs, const double *dts,
         
         freq=sat2freq(obs[i].sat,obs[i].code[0],nav);
         
-        if (obs[i].D[0]==0.0||freq==0.0||!vsat[i]||norm(rs+3+i*6,3)<=0.0) {
+        if (obs[i].D[0]==0.0||freq==0.0||!vsat[i]||
+            rates[i]==SAT_RATE_UNAVAILABLE||norm(rs+3+i*6,3)<=0.0) {
             continue;
         }
         /* LOS (line-of-sight) vector in ECEF */
@@ -560,7 +562,8 @@ static int resdop(const obsd_t *obs, int n, const double *rs, const double *dts,
 /* estimate receiver velocity ------------------------------------------------*/
 static void estvel(const obsd_t *obs, int n, const double *rs, const double *dts,
                    const nav_t *nav, const prcopt_t *opt, sol_t *sol,
-                   const double *azel, const int *vsat)
+                   const double *azel, const int *vsat,
+                   const sat_rate_status_t *rates)
 {
     double x[4]={0},dx[4],Q[16],*v,*H;
     double err=opt->err[4]; /* Doppler error (Hz) */
@@ -573,7 +576,7 @@ static void estvel(const obsd_t *obs, int n, const double *rs, const double *dts
     for (i=0;i<MAXITR;i++) {
         
         /* range rate residuals (m/s) */
-        if ((nv=resdop(obs,n,rs,dts,nav,sol->rr,x,azel,vsat,err,v,H))<4) {
+        if ((nv=resdop(obs,n,rs,dts,nav,sol->rr,x,azel,vsat,rates,err,v,H))<4) {
             break;
         }
         /* least square estimation */
@@ -614,6 +617,7 @@ extern int pntpos(const obsd_t *obs, int n, const nav_t *nav,
     prcopt_t opt_=*opt;
     double *rs,*dts,*var,*azel_,*resp;
     int i,stat,vsat[MAXOBS]={0},svh[MAXOBS];
+    sat_rate_status_t rates[2*MAXOBS];
     
     trace(3,"pntpos  : tobs=%s n=%d\n",time_str(obs[0].time,3),n);
     
@@ -633,7 +637,7 @@ extern int pntpos(const obsd_t *obs, int n, const nav_t *nav,
         opt_.tropopt=TROPOPT_SAAS;
     }
     /* satellite positons, velocities and clocks */
-    satposs(sol->time,obs,n,nav,opt_.sateph,rs,dts,var,svh);
+    satposs_arrays(sol->time,obs,n,nav,opt_.sateph,rs,dts,var,svh,rates);
     
     /* estimate receiver position with pseudorange */
     stat=estpos(obs,n,rs,dts,var,svh,nav,&opt_,sol,azel_,vsat,resp,msg);
@@ -644,7 +648,7 @@ extern int pntpos(const obsd_t *obs, int n, const nav_t *nav,
     }
     /* estimate receiver velocity with Doppler */
     if (stat) {
-        estvel(obs,n,rs,dts,nav,&opt_,sol,azel_,vsat);
+        estvel(obs,n,rs,dts,nav,&opt_,sol,azel_,vsat,rates);
     }
     if (azel) {
         for (i=0;i<n*2;i++) azel[i]=azel_[i];

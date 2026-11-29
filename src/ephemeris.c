@@ -71,7 +71,8 @@
 *                           fix bug on wrong value with ura=15 in var_ura()
 *                           use integer types in stdint.h
 *-----------------------------------------------------------------------------*/
-#include "rtklib.h"
+#include "precise_clock.h"
+#include <limits.h>
 
 /* constants and macros ------------------------------------------------------*/
 
@@ -215,7 +216,7 @@ extern double eph2clk(gtime_t time, const eph_t *eph)
 *          satellite clock includes relativity correction without code bias
 *          (tgd or bgd)
 *-----------------------------------------------------------------------------*/
-extern void eph2pos(gtime_t time, const eph_t *eph, double *rs, double *dts,
+static int evaluate_eph(gtime_t time, const eph_t *eph, double *rs, double *dts,
                     double *var)
 {
     double tk,M,E,Ek,sinE,cosE,u,r,i,O,sin2u,cos2u,x,y,sinO,cosO,cosi,mu,omge;
@@ -226,7 +227,7 @@ extern void eph2pos(gtime_t time, const eph_t *eph, double *rs, double *dts,
     
     if (eph->A<=0.0) {
         rs[0]=rs[1]=rs[2]=*dts=*var=0.0;
-        return;
+        return 0;
     }
     tk=timediff(time,eph->toe);
     
@@ -242,7 +243,7 @@ extern void eph2pos(gtime_t time, const eph_t *eph, double *rs, double *dts,
     }
     if (n>=MAX_ITER_KEPLER) {
         trace(2,"eph2pos: kepler iteration overflow sat=%2d\n",eph->sat);
-        return;
+        return 0;
     }
     sinE=sin(E); cosE=cos(E);
     
@@ -284,6 +285,12 @@ extern void eph2pos(gtime_t time, const eph_t *eph, double *rs, double *dts,
     
     /* position and clock error variance */
     *var=var_uraeph(sys,eph->sva);
+    return 1;
+}
+extern void eph2pos(gtime_t time, const eph_t *eph, double *rs, double *dts,
+                    double *var)
+{
+    (void)evaluate_eph(time,eph,rs,dts,var);
 }
 /* glonass orbit differential equations --------------------------------------*/
 static void deq(const double *x, double *xdot, const double *acc)
@@ -498,79 +505,74 @@ static seph_t *selseph(gtime_t time, int sat, const nav_t *nav)
     }
     return nav->seph+j;
 }
-/* satellite clock with broadcast ephemeris ----------------------------------*/
-static int ephclk(gtime_t time, gtime_t teph, int sat, const nav_t *nav,
-                  double *dts)
+/* Keep one selected navigation record for the seed, complete state
+ * and fallback fixed point. Corrected modes still select their own IODE. */
+typedef struct {
+    const eph_t *eph;
+    const geph_t *geph;
+    const seph_t *seph;
+} broadcast_record_t;
+
+static int select_broadcast(gtime_t teph, int sat, const nav_t *nav, int iode,
+                            broadcast_record_t *record)
 {
-    eph_t  *eph;
-    geph_t *geph;
-    seph_t *seph;
-    int sys;
-    
-    trace(4,"ephclk  : time=%s sat=%2d\n",time_str(time,3),sat);
-    
-    sys=satsys(sat,NULL);
-    
-    if (sys==SYS_GPS||sys==SYS_GAL||sys==SYS_QZS||sys==SYS_CMP||sys==SYS_IRN) {
-        if (!(eph=seleph(teph,sat,-1,nav))) return 0;
-        *dts=eph2clk(time,eph);
+    int sys=satsys(sat,NULL);
+
+    memset(record,0,sizeof(*record));
+    if (sys==SYS_GLO) record->geph=selgeph(teph,sat,iode,nav);
+    else if (sys==SYS_SBS) record->seph=selseph(teph,sat,nav);
+    else if (sys==SYS_GPS||sys==SYS_GAL||sys==SYS_QZS||sys==SYS_CMP||sys==SYS_IRN) {
+        record->eph=seleph(teph,sat,iode,nav);
     }
-    else if (sys==SYS_GLO) {
-        if (!(geph=selgeph(teph,sat,-1,nav))) return 0;
-        *dts=geph2clk(time,geph);
-    }
-    else if (sys==SYS_SBS) {
-        if (!(seph=selseph(teph,sat,nav))) return 0;
-        *dts=seph2clk(time,seph);
-    }
-    else return 0;
-    
-    return 1;
+    return record->eph||record->geph||record->seph;
 }
-/* satellite position and clock by broadcast ephemeris -----------------------*/
+
+static double broadcast_seed(gtime_t time, const broadcast_record_t *record)
+{
+    if (record->eph) return eph2clk(time,record->eph);
+    if (record->geph) return geph2clk(time,record->geph);
+    return seph2clk(time,record->seph);
+}
+
+static int broadcast_epoch(gtime_t time, const broadcast_record_t *record,
+                            double *rs, double *bias, double *var)
+{
+    int i;
+
+    if (record->eph) {
+        if (!evaluate_eph(time,record->eph,rs,bias,var)) return 0;
+    }
+    else if (record->geph) geph2pos(time,record->geph,rs,bias,var);
+    else seph2pos(time,record->seph,rs,bias,var);
+    for (i=0;i<3;i++) if (!CLOCK_FINITE(rs[i])) return 0;
+    return CLOCK_FINITE(*bias)&&CLOCK_FINITE(*var);
+}
+
+static int broadcast_state(gtime_t time, const broadcast_record_t *record,
+                            double *rs, double *dts, double *var, int *svh)
+{
+    const double step=1E-3;       /* existing forward derivative interval (s) */
+    double later[3],bias,unused;
+    int i;
+
+    *svh=-1;
+    if (!broadcast_epoch(time,record,rs,dts,var)||
+        !broadcast_epoch(timeadd(time,step),record,later,&bias,&unused)) return 0;
+    for (i=0;i<3;i++) rs[i+3]=(later[i]-rs[i])/step;
+    dts[1]=(bias-dts[0])/step;
+    *svh=record->eph?record->eph->svh:
+         record->geph?record->geph->svh:record->seph->svh;
+    return CLOCK_FINITE(dts[1]);
+}
+
 static int ephpos(gtime_t time, gtime_t teph, int sat, const nav_t *nav,
                   int iode, double *rs, double *dts, double *var, int *svh)
 {
-    eph_t  *eph;
-    geph_t *geph;
-    seph_t *seph;
-    double rst[3],dtst[1],tt=1E-3;
-    int i,sys;
-    
-    trace(4,"ephpos  : time=%s sat=%2d iode=%d\n",time_str(time,3),sat,iode);
-    
-    sys=satsys(sat,NULL);
-    
+    broadcast_record_t record;
+
     *svh=-1;
-    
-    if (sys==SYS_GPS||sys==SYS_GAL||sys==SYS_QZS||sys==SYS_CMP||sys==SYS_IRN) {
-        if (!(eph=seleph(teph,sat,iode,nav))) return 0;
-        eph2pos(time,eph,rs,dts,var);
-        time=timeadd(time,tt);
-        eph2pos(time,eph,rst,dtst,var);
-        *svh=eph->svh;
-    }
-    else if (sys==SYS_GLO) {
-        if (!(geph=selgeph(teph,sat,iode,nav))) return 0;
-        geph2pos(time,geph,rs,dts,var);
-        time=timeadd(time,tt);
-        geph2pos(time,geph,rst,dtst,var);
-        *svh=geph->svh;
-    }
-    else if (sys==SYS_SBS) {
-        if (!(seph=selseph(teph,sat,nav))) return 0;
-        seph2pos(time,seph,rs,dts,var);
-        time=timeadd(time,tt);
-        seph2pos(time,seph,rst,dtst,var);
-        *svh=seph->svh;
-    }
-    else return 0;
-    
-    /* satellite velocity and clock drift by differential approx */
-    for (i=0;i<3;i++) rs[i+3]=(rst[i]-rs[i])/tt;
-    dts[1]=(dtst[0]-dts[0])/tt;
-    
-    return 1;
+    return select_broadcast(teph,sat,nav,iode,&record)&&
+           broadcast_state(time,&record,rs,dts,var,svh);
 }
 /* satellite position and clock with sbas correction -------------------------*/
 static int satpos_sbas(gtime_t time, gtime_t teph, int sat, const nav_t *nav,
@@ -714,98 +716,205 @@ static int satpos_ssr(gtime_t time, gtime_t teph, int sat, const nav_t *nav,
 * notes  : satellite position is referenced to antenna phase center
 *          satellite clock does not include code bias correction (tgd or bgd)
 *-----------------------------------------------------------------------------*/
+static sat_clock_status_t reject_state(sat_state_t *state, gtime_t time)
+{
+    memset(state,0,sizeof(*state));
+    state->svh=-1;
+    state->time=time;
+    return state->status;
+}
+
+extern sat_clock_status_t satpos_state(gtime_t time, gtime_t teph, int sat,
+                                       int ephopt, const nav_t *nav,
+                                       sat_state_t *state)
+{
+    double *rs=state->rs,*dts=state->dts,*var=&state->var;
+    int *svh=&state->svh,ok=0;
+
+    reject_state(state,time);
+    if (!nav||sat<1||sat>MAXSAT) return state->status;
+    switch (ephopt) {
+        case EPHOPT_BRDC:
+            ok=ephpos(time,teph,sat,nav,-1,rs,dts,var,svh);
+            state->source=SAT_CLOCK_BROADCAST;
+            break;
+        case EPHOPT_SBAS:
+            ok=satpos_sbas(time,teph,sat,nav,rs,dts,var,svh);
+            state->source=SAT_CLOCK_SBAS;
+            break;
+        case EPHOPT_SSRAPC:
+        case EPHOPT_SSRCOM:
+            ok=satpos_ssr(time,teph,sat,nav,ephopt==EPHOPT_SSRCOM,rs,dts,var,svh);
+            state->source=ephopt==EPHOPT_SSRAPC?SAT_CLOCK_SSR_APC:SAT_CLOCK_SSR_COM;
+            break;
+        case EPHOPT_PREC:
+            return peph2pos_state(time,sat,nav,1,state);
+    }
+    if (!ok||!CLOCK_FINITE(dts[0])||!CLOCK_FINITE(dts[1])) return reject_state(state,time);
+    /* SBAS and SSR retain RTKLIB's existing approximate augmented rates.
+     * Those rates omit time derivatives of their applied corrections. */
+    state->rate=ephopt==EPHOPT_BRDC?SAT_RATE_COMPLETE:SAT_RATE_AUGMENTED;
+    return state->status=SAT_CLOCK_BIAS;
+}
+
+static int state_arrays(const sat_state_t *state, int require_rate, double *rs,
+                        double *dts, double *var, int *svh)
+{
+    if (state->status!=SAT_CLOCK_BIAS||
+        (require_rate&&state->rate==SAT_RATE_UNAVAILABLE)) {
+        memset(rs,0,6*sizeof(double));
+        memset(dts,0,2*sizeof(double));
+        if (var) *var=0.0;
+        *svh=-1;
+        return 0;
+    }
+    memcpy(rs,state->rs,sizeof(state->rs));
+    memcpy(dts,state->dts,sizeof(state->dts));
+    if (var) *var=state->var;
+    *svh=state->svh;
+    return 1;
+}
+
 extern int satpos(gtime_t time, gtime_t teph, int sat, int ephopt,
                   const nav_t *nav, double *rs, double *dts, double *var,
                   int *svh)
 {
-    trace(4,"satpos  : time=%s sat=%2d ephopt=%d\n",time_str(time,3),sat,ephopt);
-    
-    *svh=0;
-    
-    switch (ephopt) {
-        case EPHOPT_BRDC  : return ephpos     (time,teph,sat,nav,-1,rs,dts,var,svh);
-        case EPHOPT_SBAS  : return satpos_sbas(time,teph,sat,nav,   rs,dts,var,svh);
-        case EPHOPT_SSRAPC: return satpos_ssr (time,teph,sat,nav, 0,rs,dts,var,svh);
-        case EPHOPT_SSRCOM: return satpos_ssr (time,teph,sat,nav, 1,rs,dts,var,svh);
-        case EPHOPT_PREC  :
-            if (!peph2pos(time,sat,nav,1,rs,dts,var)) break; else return 1;
+    sat_state_t state;
+
+    satpos_state(time,teph,sat,ephopt,nav,&state);
+    return state_arrays(&state,1,rs,dts,var,svh);
+}
+
+/* Limit shifts to a range representable by timeadd on supported platforms.
+ * This guards malformed numeric input before its conversion to time_t. */
+static int valid_time_shift(double seconds)
+{
+    return CLOCK_FINITE(seconds)&&fabs(seconds)<INT_MAX;
+}
+
+/* u is the reading on the transmitting satellite clock. A fallback
+ * solution needs a common system epoch t for both state components,
+ * satisfying t = u - b(t). Check the residual on the returned state. */
+static int refine_broadcast(gtime_t u, gtime_t *t,
+                            const broadcast_record_t *record)
+{
+    double p[3],bias,var;
+    int updates;
+
+    for (updates=0;updates<=4;updates++) {
+        if (!broadcast_epoch(*t,record,p,&bias,&var)||!valid_time_shift(bias)) return 0;
+        if (fabs(timediff(u,*t)-bias)<=1E-12) return 1;
+        if (updates<4) *t=timeadd(u,-bias);
     }
-    *svh=-1;
     return 0;
 }
-/* satellite positions and clocks ----------------------------------------------
-* compute satellite positions, velocities and clocks
-* args   : gtime_t teph     I   time to select ephemeris (gpst)
-*          obsd_t *obs      I   observation data
-*          int    n         I   number of observation data
-*          nav_t  *nav      I   navigation data
-*          int    ephopt    I   ephemeris option (EPHOPT_???)
-*          double *rs       O   satellite positions and velocities (ecef)
-*          double *dts      O   satellite clocks
-*          double *var      O   sat position and clock error variances (m^2)
-*          int    *svh      O   sat health flag (-1:correction not available)
-* return : none
-* notes  : rs [(0:2)+i*6]= obs[i] sat position {x,y,z} (m)
-*          rs [(3:5)+i*6]= obs[i] sat velocity {vx,vy,vz} (m/s)
-*          dts[(0:1)+i*2]= obs[i] sat clock {bias,drift} (s|s/s)
-*          var[i]        = obs[i] sat position and clock error variance (m^2)
-*          svh[i]        = obs[i] sat health flag
-*          if no navigation data, set 0 to rs[], dts[], var[] and svh[]
-*          satellite position and clock are values at signal transmission time
-*          satellite position is referenced to antenna phase center
-*          satellite clock does not include code bias correction (tgd or bgd)
-*          any pseudorange and broadcast ephemeris are always needed to get
-*          signal transmission time
-*-----------------------------------------------------------------------------*/
+
+/* If refinement enters support of a precise source, give that source
+ * precedence only when it has its own consistent solution. Pin the
+ * chosen source and series and reject changes or cycles. */
+static int refine_precise(gtime_t u, int sat, const nav_t *nav, sat_state_t *state)
+{
+    sat_clock_source_t source=state->source;
+    uint32_t series=state->clock_series;
+    int updates;
+
+    for (updates=0;updates<=4;updates++) {
+        if (state->status!=SAT_CLOCK_BIAS||state->source!=source||
+            state->clock_series!=series||!valid_time_shift(state->dts[0])) return 0;
+        if (fabs(timediff(u,state->time)-state->dts[0])<=1E-12) return 1;
+        if (updates<4) peph2pos_state(timeadd(u,-state->dts[0]),sat,nav,1,state);
+    }
+    return 0;
+}
+
+static void observation_state(gtime_t teph, const obsd_t *obs, const nav_t *nav,
+                              int ephopt, sat_state_t *state)
+{
+    broadcast_record_t record;
+    gtime_t u,t;
+    double shift,bias,brs[6],unused;
+    int j,svh;
+
+    reject_state(state,obs->time);
+    if (!nav) return;
+    for (j=0;j<NFREQ&&obs->P[j]==0.0;j++) {}
+    if (j>=NFREQ) return;
+    shift=-obs->P[j]/CLIGHT;
+    if (!valid_time_shift(shift)||!select_broadcast(teph,obs->sat,nav,-1,&record)) return;
+    u=timeadd(obs->time,shift);
+    bias=broadcast_seed(u,&record);
+    if (!valid_time_shift(bias)) return;
+    t=timeadd(u,-bias);
+    if (satpos_state(t,teph,obs->sat,ephopt,nav,state)!=SAT_CLOCK_ORBIT_ONLY) return;
+
+    if (!refine_broadcast(u,&t,&record)) {
+        trace(2,"satposs: broadcast clock failed to converge sat=%d\n",obs->sat);
+        reject_state(state,t);
+        return;
+    }
+    switch (peph2pos_state(t,obs->sat,nav,1,state)) {
+        case SAT_CLOCK_BIAS:
+            if (!refine_precise(u,obs->sat,nav,state)) {
+                trace(2,"satposs: inconsistent precise clock source sat=%d\n",obs->sat);
+                if (state->status!=SAT_CLOCK_BAD_METADATA) reject_state(state,t);
+            }
+            return;
+        case SAT_CLOCK_ORBIT_ONLY:
+            break;
+        default:
+            return;
+    }
+    if (!broadcast_state(t,&record,brs,state->dts,&unused,&svh)||
+        fabs(timediff(u,t)-state->dts[0])>1E-12) {
+        reject_state(state,t);
+        return;
+    }
+    /* Retain the precise orbit. The inherited 30 m clock sigma is a
+     * range-domain heuristic. The precise orbit/clock model assumes
+     * zero cross-covariance, and broadcast URA is a combined quantity. */
+    state->var+=SQR(STD_BRDCCLK);
+    state->svh=svh;
+    state->source=SAT_CLOCK_BROADCAST;
+    state->rate=SAT_RATE_COMPLETE;
+    state->status=SAT_CLOCK_BIAS;
+}
+
+extern void satposs_state(gtime_t teph, const obsd_t *obs, int n,
+                           const nav_t *nav, int ephopt, sat_state_t *states)
+{
+    int i;
+    for (i=0;i<n&&i<2*MAXOBS;i++) observation_state(teph,obs+i,nav,ephopt,states+i);
+}
+
+static void collect_states(gtime_t teph, const obsd_t *obs, int n,
+                            const nav_t *nav, int ephopt, int require_rate,
+                            double *rs, double *dts, double *var, int *svh,
+                            sat_rate_status_t *rates)
+{
+    sat_state_t state;
+    int i;
+
+    for (i=0;i<n&&i<2*MAXOBS;i++) {
+        observation_state(teph,obs+i,nav,ephopt,&state);
+        state_arrays(&state,require_rate,rs+i*6,dts+i*2,var+i,svh+i);
+        if (rates) rates[i]=state.rate;
+        trace(4,"satposs: %s sat=%d bias_ns=%.9f var=%.6f status=%d rate=%d source=%d\n",
+              time_str(state.time,6),obs[i].sat,state.dts[0]*1E9,var[i],
+              state.status,state.rate,state.source);
+    }
+}
+
+void satposs_arrays(gtime_t teph, const obsd_t *obs, int n, const nav_t *nav,
+                    int ephopt, double *rs, double *dts, double *var, int *svh,
+                    sat_rate_status_t *rates)
+{
+    collect_states(teph,obs,n,nav,ephopt,0,rs,dts,var,svh,rates);
+}
+
 extern void satposs(gtime_t teph, const obsd_t *obs, int n, const nav_t *nav,
                     int ephopt, double *rs, double *dts, double *var, int *svh)
 {
-    gtime_t time[2*MAXOBS]={{0}};
-    double dt,pr;
-    int i,j;
-    
-    trace(3,"satposs : teph=%s n=%d ephopt=%d\n",time_str(teph,3),n,ephopt);
-    
-    for (i=0;i<n&&i<2*MAXOBS;i++) {
-        for (j=0;j<6;j++) rs [j+i*6]=0.0;
-        for (j=0;j<2;j++) dts[j+i*2]=0.0;
-        var[i]=0.0; svh[i]=0;
-        
-        /* search any pseudorange */
-        for (j=0,pr=0.0;j<NFREQ;j++) if ((pr=obs[i].P[j])!=0.0) break;
-        
-        if (j>=NFREQ) {
-            trace(3,"no pseudorange %s sat=%2d\n",time_str(obs[i].time,3),obs[i].sat);
-            continue;
-        }
-        /* transmission time by satellite clock */
-        time[i]=timeadd(obs[i].time,-pr/CLIGHT);
-        
-        /* satellite clock bias by broadcast ephemeris */
-        if (!ephclk(time[i],teph,obs[i].sat,nav,&dt)) {
-            trace(3,"no broadcast clock %s sat=%2d\n",time_str(time[i],3),obs[i].sat);
-            continue;
-        }
-        time[i]=timeadd(time[i],-dt);
-        
-        /* satellite position and clock at transmission time */
-        if (!satpos(time[i],teph,obs[i].sat,ephopt,nav,rs+i*6,dts+i*2,var+i,
-                    svh+i)) {
-            trace(3,"no ephemeris %s sat=%2d\n",time_str(time[i],3),obs[i].sat);
-            continue;
-        }
-        /* if no precise clock available, use broadcast clock instead */
-        if (dts[i*2]==0.0) {
-            if (!ephclk(time[i],teph,obs[i].sat,nav,dts+i*2)) continue;
-            dts[1+i*2]=0.0;
-            *var=SQR(STD_BRDCCLK);
-        }
-    }
-    for (i=0;i<n&&i<2*MAXOBS;i++) {
-        trace(4,"%s sat=%2d rs=%13.3f %13.3f %13.3f dts=%12.3f var=%7.3f svh=%02X\n",
-              time_str(time[i],6),obs[i].sat,rs[i*6],rs[1+i*6],rs[2+i*6],
-              dts[i*2]*1E9,var[i],svh[i]);
-    }
+    collect_states(teph,obs,n,nav,ephopt,1,rs,dts,var,svh,NULL);
 }
 /* set selected satellite ephemeris --------------------------------------------
 * Set selected satellite ephemeris for multiple ones like LNAV - CNAV, I/NAV -

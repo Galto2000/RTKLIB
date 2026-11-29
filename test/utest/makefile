@@ -32,13 +32,61 @@ PNT_SOURCES = $(SRC)/rtkcmn.c $(SRC)/ephemeris.c $(SRC)/preceph.c \
 PNT_FLAGS = -std=gnu99 -Wall -Wextra -O2 -g -DTRACE \
             -DENAGLO -DENAQZS -DENAGAL -DENACMP -DENAIRN -DNFREQ=5
 
-t_pntpos: t_pntpos.c $(SRC)/pntpos.c $(SRC)/rtklib.h $(PNT_SOURCES)
+t_pntpos: t_pntpos.c $(SRC)/pntpos.c $(SRC)/rtklib.h $(SRC)/precise_clock.h $(PNT_SOURCES)
 	$(CC) $(CPPFLAGS) $(PNT_FLAGS) -I$(SRC) -o $@ \
 	    t_pntpos.c $(PNT_SOURCES) $(LDFLAGS) -lm -lrt -pthread
 
 .PHONY: check-pntpos
 check-pntpos: t_pntpos
 	./t_pntpos
+
+CLOCK_CORE = $(PNT_SOURCES) $(SRC)/rinex.c
+CLOCK_TESTS = t_satclock.c t_satclock_diff.c t_satclock_ppp.c
+CLOCK_SUPPORT = $(SRC)/lambda.c $(SRC)/ppp_ar.c $(SRC)/tides.c
+CLOCK_C_OBJECTS = $(patsubst $(SRC)/%.c,t_satclock_%.o,$(CLOCK_CORE))
+
+t_satclock: $(CLOCK_TESTS) $(CLOCK_CORE) $(CLOCK_SUPPORT) $(SRC)/pntpos.c \
+            $(SRC)/rtkpos.c $(SRC)/ppp.c $(SRC)/rtklib.h $(SRC)/precise_clock.h
+	$(CC) $(CPPFLAGS) $(PNT_FLAGS) -I$(SRC) -o $@ \
+	    $(CLOCK_TESTS) $(CLOCK_CORE) $(CLOCK_SUPPORT) $(LDFLAGS) -lm -lrt -pthread
+
+t_satclock_%.o: $(SRC)/%.c $(SRC)/rtklib.h $(SRC)/precise_clock.h
+	$(CC) $(CPPFLAGS) $(PNT_FLAGS) -I$(SRC) -c $< -o $@
+
+t_satclock_cpp: t_satclock_cpp.cpp $(CLOCK_C_OBJECTS)
+	$(CXX) $(CPPFLAGS) $(filter-out -std=gnu99,$(PNT_FLAGS)) -std=c++11 -I$(SRC) \
+	    -o $@ $^ $(LDFLAGS) -lm -lrt -pthread
+
+t_product_replace: t_product_replace.c $(CLOCK_CORE) $(SRC)/rtksvr.c $(SRC)/rtklib.h $(SRC)/precise_clock.h
+	$(CC) $(CPPFLAGS) $(PNT_FLAGS) -I$(SRC) -ffunction-sections -fdata-sections \
+	    -o $@ t_product_replace.c $(CLOCK_CORE) $(LDFLAGS) \
+	    -Wl,--gc-sections,--wrap=realloc -lm -lrt -pthread
+
+.PHONY: check-sat-clock
+check-sat-clock: t_satclock t_satclock_cpp t_product_replace
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+	    cd "$$tmp" && "$(CURDIR)/t_satclock" && "$(CURDIR)/t_satclock_cpp" && \
+	    "$(CURDIR)/t_product_replace"
+
+t_product_matrix: t_product_matrix.c $(CLOCK_CORE) $(SRC)/rtksvr.c $(SRC)/rtklib.h $(SRC)/precise_clock.h
+	$(CC) $(CPPFLAGS) $(PNT_FLAGS) -I$(SRC) -ffunction-sections -fdata-sections \
+	    -o $@ t_product_matrix.c $(CLOCK_CORE) $(LDFLAGS) -Wl,--gc-sections -lm -lrt -pthread
+
+t_product_disabled: t_product_disabled.c $(SRC)/rtkcmn.c $(SRC)/rinex.c $(SRC)/rtklib.h $(SRC)/precise_clock.h
+	$(CC) $(CPPFLAGS) $(filter-out -DENAGLO,$(PNT_FLAGS)) -I$(SRC) \
+	    -o $@ t_product_disabled.c $(SRC)/rtkcmn.c $(SRC)/rinex.c $(LDFLAGS) -lm -lrt -pthread
+
+PYTHON ?= python3
+.PHONY: check-product-matrix
+check-product-matrix: t_product_matrix t_product_disabled
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+	    cd "$$tmp" && $(PYTHON) "$(CURDIR)/precise_product_fixtures.py" && \
+	    "$(CURDIR)/t_product_matrix" && "$(CURDIR)/t_product_disabled"
+
+# The application is built separately with its established GCC makefile.
+.PHONY: check-precise-app
+check-precise-app:
+	sh check-precise-app.sh "$(CURDIR)/../../app/consapp/rnx2rtkp/gcc/rnx2rtkp" "$(CURDIR)/../data" "$(PYTHON)"
 
 rtkcmn.o   : $(SRC)/rtklib.h $(SRC)/rtkcmn.c
 	$(CC) -c $(CFLAGS) $(SRC)/rtkcmn.c
@@ -100,4 +148,4 @@ utest14 :
 	./t_tle     > utest14.out
 
 clean :
-	rm -f *.o *.out *.exe $(BIN) t_pntpos *.stackdump gmon.out
+	rm -f *.o *.out *.exe $(BIN) t_pntpos t_satclock t_satclock_cpp t_product_replace t_product_matrix t_product_disabled *.stackdump gmon.out
