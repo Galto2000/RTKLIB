@@ -1,0 +1,32 @@
+{
+  "name": "RTKLIB",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "workspaceFolder": "/workspace/RTKLIB",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace/RTKLIB,type=bind",
+  "remoteUser": "root",
+  "containerEnv": {
+    "CODEX_HOME": "/root/.codex"
+  },
+  "initializeCommand": [
+    "mkdir",
+    "-p",
+    "-m",
+    "700",
+    "${localEnv:HOME}/Projects/Codex-Reports/RTKLIB"
+  ],
+  "mounts": [
+    "source=rtklib-codex-state,target=/root/.codex,type=volume",
+    "source=${localEnv:HOME}/Projects/Codex-Reports/RTKLIB,target=/codex-reports,type=bind"
+  ],
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-vscode.cpptools",
+        "openai.chatgpt"
+      ]
+    }
+  }
+}

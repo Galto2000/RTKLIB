@@ -12,3 +12,10 @@ __astcache
 
 # Local working reports
 /codex_reports/
+
+# RTKLIB GCC build output
+/app/consapp/rnx2rtkp/gcc/rnx2rtkp
+
+# Native point-position regression output
+/test/utest/t_pntpos
+/test/utest/t_pntpos_*.trace
