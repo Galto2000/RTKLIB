@@ -88,6 +88,16 @@ check-product-matrix: t_product_matrix t_product_disabled
 check-precise-app:
 	sh check-precise-app.sh "$(CURDIR)/../../app/consapp/rnx2rtkp/gcc/rnx2rtkp" "$(CURDIR)/../data" "$(PYTHON)"
 
+# Run against the application built by the established GCC makefile.
+.PHONY: check-sat-trace
+check-sat-trace:
+	@tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+	    $(CC) $(CPPFLAGS) $(PNT_FLAGS) -I$(SRC) -o "$$tmp/t_sat_trace" \
+	        t_sat_trace.c $(PNT_SOURCES) $(LDFLAGS) -lm -lrt -pthread && \
+	    cd "$$tmp" && ./t_sat_trace fixture.trace && \
+	    $(PYTHON) "$(CURDIR)/check-sat-trace.py" \
+	        "$(CURDIR)/../../app/consapp/rnx2rtkp/gcc/rnx2rtkp" "$(CURDIR)/../data" fixture.trace
+
 rtkcmn.o   : $(SRC)/rtklib.h $(SRC)/rtkcmn.c
 	$(CC) -c $(CFLAGS) $(SRC)/rtkcmn.c
 rinex.o    : $(SRC)/rtklib.h $(SRC)/rinex.c

@@ -454,7 +454,11 @@ static eph_t *seleph(gtime_t time, int sat, int iode, const nav_t *nav)
             if (timediff(nav->eph[i].toe,time)>=0.0) continue; /* AOD<=0 */
         }
         if ((t=fabs(timediff(nav->eph[i].toe,time)))>tmax) continue;
-        if (iode>=0) return nav->eph+i;
+        if (iode>=0) {
+            trace(4,"seleph selected: sat=%2d iode=%d toe=%s index=%d\n",
+                  sat,nav->eph[i].iode,time_str(nav->eph[i].toe,3),i);
+            return nav->eph+i;
+        }
         if (t<=tmin) {j=i; tmin=t;} /* toe closest to time */
     }
     if (iode>=0||j<0) {
@@ -462,6 +466,8 @@ static eph_t *seleph(gtime_t time, int sat, int iode, const nav_t *nav)
               time_str(time,0),sat,iode);
         return NULL;
     }
+    trace(4,"seleph selected: sat=%2d iode=%d toe=%s index=%d\n",
+          sat,nav->eph[j].iode,time_str(nav->eph[j].toe,3),j);
     return nav->eph+j;
 }
 /* select glonass ephememeris ------------------------------------------------*/
@@ -476,7 +482,11 @@ static geph_t *selgeph(gtime_t time, int sat, int iode, const nav_t *nav)
         if (nav->geph[i].sat!=sat) continue;
         if (iode>=0&&nav->geph[i].iode!=iode) continue;
         if ((t=fabs(timediff(nav->geph[i].toe,time)))>tmax) continue;
-        if (iode>=0) return nav->geph+i;
+        if (iode>=0) {
+            trace(4,"selgeph selected: sat=%2d iode=%d toe=%s index=%d\n",
+                  sat,nav->geph[i].iode,time_str(nav->geph[i].toe,3),i);
+            return nav->geph+i;
+        }
         if (t<=tmin) {j=i; tmin=t;} /* toe closest to time */
     }
     if (iode>=0||j<0) {
@@ -484,6 +494,8 @@ static geph_t *selgeph(gtime_t time, int sat, int iode, const nav_t *nav)
               sat,iode);
         return NULL;
     }
+    trace(4,"selgeph selected: sat=%2d iode=%d toe=%s index=%d\n",
+          sat,nav->geph[j].iode,time_str(nav->geph[j].toe,3),j);
     return nav->geph+j;
 }
 /* select sbas ephememeris ---------------------------------------------------*/
@@ -503,6 +515,8 @@ static seph_t *selseph(gtime_t time, int sat, const nav_t *nav)
         trace(3,"no sbas ephemeris     : %s sat=%2d\n",time_str(time,0),sat);
         return NULL;
     }
+    trace(4,"selseph selected: sat=%2d t0=%s index=%d\n",
+          sat,time_str(nav->seph[j].t0,3),j);
     return nav->seph+j;
 }
 /* Keep one selected navigation record for the seed, complete state
@@ -827,7 +841,9 @@ static int refine_precise(gtime_t u, int sat, const nav_t *nav, sat_state_t *sta
     return 0;
 }
 
-static void observation_state(gtime_t teph, const obsd_t *obs, const nav_t *nav,
+/* Report whether a transmission epoch was formed. On early rejection
+ * state->time still holds the observation's reception tag. */
+static int observation_state(gtime_t teph, const obsd_t *obs, const nav_t *nav,
                               int ephopt, sat_state_t *state)
 {
     broadcast_record_t record;
@@ -836,21 +852,21 @@ static void observation_state(gtime_t teph, const obsd_t *obs, const nav_t *nav,
     int j,svh;
 
     reject_state(state,obs->time);
-    if (!nav) return;
+    if (!nav) return 0;
     for (j=0;j<NFREQ&&obs->P[j]==0.0;j++) {}
-    if (j>=NFREQ) return;
+    if (j>=NFREQ) return 0;
     shift=-obs->P[j]/CLIGHT;
-    if (!valid_time_shift(shift)||!select_broadcast(teph,obs->sat,nav,-1,&record)) return;
+    if (!valid_time_shift(shift)||!select_broadcast(teph,obs->sat,nav,-1,&record)) return 0;
     u=timeadd(obs->time,shift);
     bias=broadcast_seed(u,&record);
-    if (!valid_time_shift(bias)) return;
+    if (!valid_time_shift(bias)) return 0;
     t=timeadd(u,-bias);
-    if (satpos_state(t,teph,obs->sat,ephopt,nav,state)!=SAT_CLOCK_ORBIT_ONLY) return;
+    if (satpos_state(t,teph,obs->sat,ephopt,nav,state)!=SAT_CLOCK_ORBIT_ONLY) return 1;
 
     if (!refine_broadcast(u,&t,&record)) {
         trace(2,"satposs: broadcast clock failed to converge sat=%d\n",obs->sat);
         reject_state(state,t);
-        return;
+        return 1;
     }
     switch (peph2pos_state(t,obs->sat,nav,1,state)) {
         case SAT_CLOCK_BIAS:
@@ -858,16 +874,16 @@ static void observation_state(gtime_t teph, const obsd_t *obs, const nav_t *nav,
                 trace(2,"satposs: inconsistent precise clock source sat=%d\n",obs->sat);
                 if (state->status!=SAT_CLOCK_BAD_METADATA) reject_state(state,t);
             }
-            return;
+            return 1;
         case SAT_CLOCK_ORBIT_ONLY:
             break;
         default:
-            return;
+            return 1;
     }
     if (!broadcast_state(t,&record,brs,state->dts,&unused,&svh)||
         fabs(timediff(u,t)-state->dts[0])>1E-12) {
         reject_state(state,t);
-        return;
+        return 1;
     }
     /* Retain the precise orbit. The inherited 30 m clock sigma is a
      * range-domain heuristic. The precise orbit/clock model assumes
@@ -877,13 +893,48 @@ static void observation_state(gtime_t teph, const obsd_t *obs, const nav_t *nav,
     state->source=SAT_CLOCK_BROADCAST;
     state->rate=SAT_RATE_COMPLETE;
     state->status=SAT_CLOCK_BIAS;
+    return 1;
+}
+
+/* The level-3 header gives the GPST selection epoch, requested input
+ * count and ephemeris mode. At level 4, each processed observation has
+ * one legacy state row (GPST, metres, ns, m^2, hex health), followed by
+ * the clock status record. Its obs field is the 1-based input position
+ * even when two receivers report the same satellite. tx=0 marks the
+ * reception tag used when no transmission epoch could be formed.
+ * Status and rate govern which of the numeric fields are available. */
+static void trace_satposs_header(gtime_t teph, int n, int ephopt)
+{
+    trace(3,"satposs : teph=%s n=%d ephopt=%d\n",time_str(teph,3),n,ephopt);
+}
+
+static void trace_satposs_row(const obsd_t *obs, int row, int tx, const sat_state_t *state)
+{
+    char time[64];
+    unsigned int health=(unsigned int)(state->status==SAT_CLOCK_BIAS?state->svh:-1);
+
+    time2str(state->time,time,6);
+    /* Keep the legacy row intact. The adjacent status line identifies
+     * unavailable fields and identifies repeated satellites by input row. */
+    trace(4,"%s sat=%2d rs=%13.3f %13.3f %13.3f dts=%12.3f var=%7.3f svh=%02X\n",
+          time,obs->sat,state->rs[0],state->rs[1],state->rs[2],state->dts[0]*1E9,
+          state->var,health);
+    trace(4,"satposs: %s sat=%d bias_ns=%.9f var=%.6f status=%d rate=%d source=%d "
+            "series=%u obs=%d rcv=%u tx=%d\n",
+          time,obs->sat,state->dts[0]*1E9,state->var,state->status,state->rate,
+          state->source,(unsigned int)state->clock_series,row,(unsigned int)obs->rcv,tx);
 }
 
 extern void satposs_state(gtime_t teph, const obsd_t *obs, int n,
                            const nav_t *nav, int ephopt, sat_state_t *states)
 {
-    int i;
-    for (i=0;i<n&&i<2*MAXOBS;i++) observation_state(teph,obs+i,nav,ephopt,states+i);
+    int i,tx;
+
+    trace_satposs_header(teph,n,ephopt);
+    for (i=0;i<n&&i<2*MAXOBS;i++) {
+        tx=observation_state(teph,obs+i,nav,ephopt,states+i);
+        trace_satposs_row(obs+i,i+1,tx,states+i);
+    }
 }
 
 static void collect_states(gtime_t teph, const obsd_t *obs, int n,
@@ -892,15 +943,14 @@ static void collect_states(gtime_t teph, const obsd_t *obs, int n,
                             sat_rate_status_t *rates)
 {
     sat_state_t state;
-    int i;
+    int i,tx;
 
+    trace_satposs_header(teph,n,ephopt);
     for (i=0;i<n&&i<2*MAXOBS;i++) {
-        observation_state(teph,obs+i,nav,ephopt,&state);
+        tx=observation_state(teph,obs+i,nav,ephopt,&state);
         state_arrays(&state,require_rate,rs+i*6,dts+i*2,var+i,svh+i);
         if (rates) rates[i]=state.rate;
-        trace(4,"satposs: %s sat=%d bias_ns=%.9f var=%.6f status=%d rate=%d source=%d\n",
-              time_str(state.time,6),obs[i].sat,state.dts[0]*1E9,var[i],
-              state.status,state.rate,state.source);
+        trace_satposs_row(obs+i,i+1,tx,&state);
     }
 }
 
